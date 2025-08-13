@@ -1,0 +1,203 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: vulnerability-scanner-platform
+  namespace: openshift-gitops
+  labels:
+    app: vulnerability-scanner
+  finalizers:
+  - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  
+  source:
+    repoURL: https://github.com/your-org/vuln-scanner-platform
+    targetRevision: main
+    path: openshift/
+    
+    # Helm specific config
+    helm:
+      valueFiles:
+      - values-openshift.yaml
+      parameters:
+      - name: cluster.domain
+        value: apps.example.com
+      - name: scanner.replicas
+        value: "2"
+      - name: monitoring.enabled
+        value: "true"
+    
+    # Kustomize specific config (alternative to Helm)
+    kustomize:
+      namePrefix: vuln-
+      nameSuffix: -prod
+      images:
+      - scan-orchestrator=image-registry.openshift-image-registry.svc:5000/vuln-scanning/scan-orchestrator:latest
+      - trivy-scanner=image-registry.openshift-image-registry.svc:5000/vuln-scanning/trivy-scanner:custom
+      - grype-scanner=image-registry.openshift-image-registry.svc:5000/vuln-scanning/grype-scanner:custom
+  
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: vuln-scanning
+  
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+    - CreateNamespace=true
+    - PrunePropagationPolicy=foreground
+    - PruneLast=true
+    - RespectIgnoreDifferences=true
+    - ApplyOutOfSyncOnly=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+  
+  revisionHistoryLimit: 10
+  
+  ignoreDifferences:
+  - group: apps.openshift.io
+    kind: DeploymentConfig
+    jsonPointers:
+    - /spec/template/spec/containers/0/image
+  - group: image.openshift.io
+    kind: ImageStream
+    jsonPointers:
+    - /status
+  - group: route.openshift.io
+    kind: Route
+    jsonPointers:
+    - /status
+  - group: build.openshift.io
+    kind: BuildConfig
+    jsonPointers:
+    - /status
+  
+  info:
+  - name: 'Description'
+    value: 'Vulnerability Scanner Platform for container security'
+  - name: 'Owner'
+    value: 'Security Team'
+  - name: 'Documentation'
+    value: 'https://github.com/your-org/vuln-scanner-platform/blob/main/README.md'
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: vulnerability-scanner-environments
+  namespace: openshift-gitops
+spec:
+  generators:
+  - list:
+      elements:
+      - env: dev
+        namespace: vuln-dev
+        replicas: "1"
+        domain: dev.apps.example.com
+      - env: staging
+        namespace: vuln-staging
+        replicas: "2"
+        domain: staging.apps.example.com
+      - env: prod
+        namespace: vuln-prod
+        replicas: "3"
+        domain: apps.example.com
+  
+  template:
+    metadata:
+      name: '{{env}}-vulnerability-scanner'
+      labels:
+        environment: '{{env}}'
+        app: vulnerability-scanner
+    spec:
+      project: default
+      
+      source:
+        repoURL: https://github.com/your-org/vuln-scanner-platform
+        targetRevision: '{{env}}'
+        path: openshift/
+        
+        helm:
+          valueFiles:
+          - 'values-{{env}}.yaml'
+          parameters:
+          - name: environment
+            value: '{{env}}'
+          - name: namespace
+            value: '{{namespace}}'
+          - name: replicas
+            value: '{{replicas}}'
+          - name: domain
+            value: '{{domain}}'
+      
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: '{{namespace}}'
+      
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+        - CreateNamespace=true
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: vulnerability-scanner
+  namespace: openshift-gitops
+spec:
+  description: Vulnerability Scanner Platform Project
+  
+  sourceRepos:
+  - 'https://github.com/your-org/vuln-scanner-platform'
+  - 'https://github.com/your-org/scanner-configs'
+  
+  destinations:
+  - namespace: 'vuln-*'
+    server: https://kubernetes.default.svc
+  - namespace: 'defectdojo'
+    server: https://kubernetes.default.svc
+  
+  clusterResourceWhitelist:
+  - group: ''
+    kind: Namespace
+  - group: security.openshift.io
+    kind: SecurityContextConstraints
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRole
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRoleBinding
+  
+  namespaceResourceWhitelist:
+  - group: '*'
+    kind: '*'
+  
+  roles:
+  - name: admin
+    policies:
+    - p, proj:vulnerability-scanner:admin, applications, *, vulnerability-scanner/*, allow
+    - p, proj:vulnerability-scanner:admin, repositories, *, *, allow
+    groups:
+    - security-team
+    - platform-team
+  
+  - name: developer
+    policies:
+    - p, proj:vulnerability-scanner:developer, applications, get, vulnerability-scanner/*, allow
+    - p, proj:vulnerability-scanner:developer, applications, sync, vulnerability-scanner/*, allow
+    groups:
+    - developers
+  
+  - name: viewer
+    policies:
+    - p, proj:vulnerability-scanner:viewer, applications, get, vulnerability-scanner/*, allow
+    groups:
+    - auditors

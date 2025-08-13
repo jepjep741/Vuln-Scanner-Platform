@@ -1,0 +1,35 @@
+apiVersion: v2
+name: vuln-scanner
+description: On-premise container vulnerability scanning solution with DefectDojo
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - security
+  - vulnerability
+  - scanning
+  - defectdojo
+  - trivy
+  - grype
+  - snyk
+  - clair
+  - nuclei
+home: https://github.com/your-org/vuln-scanner
+sources:
+  - https://github.com/your-org/vuln-scanner
+maintainers:
+  - name: Security Team
+    email: security@your-org.com
+dependencies:
+  - name: postgresql
+    version: 12.1.0
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.enabled
+  - name: redis
+    version: 17.3.0
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.enabled
+  - name: defectdojo
+    version: 1.6.0
+    repository: file://../defectdojo
+    condition: defectdojo.enabled

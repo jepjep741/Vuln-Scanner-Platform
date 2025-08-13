@@ -1,0 +1,468 @@
+## OpenShift-specific values for Vulnerability Scanner
+## This file contains OpenShift-specific configurations
+
+global:
+  openshift: true
+  storageClass: ocs-storagecluster-ceph-rbd
+  domain: apps.example.com
+  registry: image-registry.openshift-image-registry.svc:5000
+  imagePullPolicy: Always
+  
+## OpenShift Project (Namespace) configuration
+projects:
+  scanning: vuln-scanning
+  defectdojo: vuln-defectdojo
+  monitoring: vuln-monitoring
+  jobs: vuln-scanner-jobs
+
+## Orchestrator configuration for OpenShift
+orchestrator:
+  enabled: true
+  replicaCount: 2
+  deploymentConfig: true  # Use OpenShift DeploymentConfig instead of Deployment
+  image:
+    repository: scan-orchestrator
+    tag: latest
+  imageStream:
+    enabled: true
+    namespace: vuln-scanning
+  buildConfig:
+    enabled: true
+    sourceStrategy: docker
+    gitUri: https://github.com/your-org/scanner-orchestrator
+  service:
+    type: ClusterIP
+    port: 8080
+    metricsPort: 9090
+  route:
+    enabled: true
+    host: scanner-api.apps.example.com
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+  config:
+    logLevel: INFO
+    maxParallelScans: 10
+    scannerTimeout: 3600
+    retryAttempts: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    fsGroup: 1001
+    seLinuxOptions:
+      level: "s0:c123,c456"
+
+## Scanner configurations for OpenShift
+scanners:
+  trivy:
+    enabled: true
+    image: trivy-scanner
+    tag: custom
+    imageStream:
+      enabled: true
+      namespace: vuln-scanning
+    buildConfig:
+      enabled: true
+      dockerfilePath: docker/scanners/trivy/Dockerfile
+    offlineMode: true
+    cacheSize: 10Gi
+    timeout: 600
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+        
+  grype:
+    enabled: true
+    image: grype-scanner
+    tag: custom
+    imageStream:
+      enabled: true
+      namespace: vuln-scanning
+    buildConfig:
+      enabled: true
+      dockerfilePath: docker/scanners/grype/Dockerfile
+    dbAutoUpdate: false
+    cacheSize: 5Gi
+    timeout: 600
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+        
+  snyk:
+    enabled: true
+    broker:
+      enabled: true
+      deploymentConfig: true
+      token: "" # Set via secret
+      openShiftRegistry: true
+      registryUrl: image-registry.openshift-image-registry.svc:5000
+      crType: openshift
+      imageStream:
+        enabled: true
+        namespace: vuln-scanning
+      acceptRules: |
+        [
+          {
+            "method": "GET",
+            "path": "/api/v1/images/*",
+            "origin": "image-registry.openshift-image-registry.svc:5000"
+          }
+        ]
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+        
+  clair:
+    enabled: true
+    deploymentConfig: true
+    imageStream:
+      enabled: true
+      namespace: vuln-scanning
+    database:
+      type: postgresql
+      host: postgresql.vuln-scanning.svc.cluster.local
+      port: 5432
+      name: clair
+      sslmode: disable
+    api:
+      port: 6060
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: 2000m
+        memory: 4Gi
+        
+  nuclei:
+    enabled: true
+    image: nuclei-scanner
+    tag: custom
+    imageStream:
+      enabled: true
+      namespace: vuln-scanning
+    buildConfig:
+      enabled: true
+      dockerfilePath: docker/scanners/nuclei/Dockerfile
+    templatesRepo: https://github.com/projectdiscovery/nuclei-templates
+    updateTemplates: daily
+    timeout: 1200
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+
+## Database configuration for OpenShift
+postgresql:
+  enabled: true
+  deploymentConfig: true
+  imageStream:
+    enabled: true
+    namespace: openshift
+    name: postgresql
+    tag: "14-el8"
+  auth:
+    database: scandb
+    username: scanuser
+    existingSecret: postgresql-secret
+  persistence:
+    enabled: true
+    size: 100Gi
+    storageClass: ocs-storagecluster-ceph-rbd
+  metrics:
+    enabled: true
+  securityContext:
+    enabled: true
+    fsGroup: 26
+    runAsUser: 26
+
+## Redis configuration for OpenShift
+redis:
+  enabled: true
+  deploymentConfig: true
+  imageStream:
+    enabled: true
+    namespace: vuln-scanning
+    name: redis
+    tag: "7-alpine"
+  auth:
+    enabled: true
+    existingSecret: redis-secret
+  persistence:
+    enabled: true
+    size: 50Gi
+    storageClass: ocs-storagecluster-ceph-rbd
+  metrics:
+    enabled: true
+  securityContext:
+    enabled: true
+    fsGroup: 1001
+    runAsUser: 1001
+
+## DefectDojo configuration for OpenShift
+defectdojo:
+  enabled: true
+  deploymentConfig: true
+  route:
+    enabled: true
+    host: defectdojo.apps.example.com
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+  django:
+    imageStream:
+      enabled: true
+      namespace: vuln-defectdojo
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+  celery:
+    worker:
+      replicaCount: 2
+      resources:
+        requests:
+          cpu: 500m
+          memory: 512Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
+  postgresql:
+    enabled: true
+    persistence:
+      size: 100Gi
+      storageClass: ocs-storagecluster-ceph-rbd
+  redis:
+    enabled: true
+
+## Monitoring configuration for OpenShift
+monitoring:
+  openShiftMonitoring:
+    enabled: true  # Use OpenShift built-in monitoring
+    serviceMonitor:
+      enabled: true
+      namespace: openshift-monitoring
+  prometheus:
+    enabled: false  # Disabled when using OpenShift monitoring
+  grafana:
+    enabled: true
+    route:
+      enabled: true
+      host: grafana-scanner.apps.example.com
+      tls:
+        termination: edge
+    adminPassword: "" # Set via secret
+    dashboards:
+      enabled: true
+      scannerDashboard: true
+      systemDashboard: true
+      securityDashboard: true
+  alertmanager:
+    enabled: true
+    route:
+      enabled: true
+      host: alertmanager-scanner.apps.example.com
+    config:
+      receivers:
+        - name: 'email'
+          email_configs:
+            - to: 'security-team@your-org.com'
+        - name: 'slack'
+          slack_configs:
+            - api_url: '' # Set via secret
+              channel: '#security-alerts'
+
+## OpenShift Routes (instead of Ingress)
+routes:
+  enabled: true
+  annotations:
+    haproxy.router.openshift.io/timeout: 300s
+    router.openshift.io/cookie_name: scanner-session
+  scanner:
+    host: scanner-api.apps.example.com
+    path: /
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+  defectdojo:
+    host: defectdojo.apps.example.com
+    path: /
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+  grafana:
+    host: grafana-scanner.apps.example.com
+    path: /
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+
+## Tekton Pipelines configuration
+pipelines:
+  enabled: true
+  namespace: vuln-scanning
+  triggers:
+    enabled: true
+    webhook:
+      enabled: true
+      route:
+        host: scanner-webhook.apps.example.com
+  tasks:
+    buildTasks: true
+    scanTasks: true
+    uploadTasks: true
+  pipelineRuns:
+    historyLimit: 10
+    ttlSecondsAfterFinished: 86400
+
+## GitOps with ArgoCD
+gitops:
+  enabled: true
+  argocd:
+    namespace: openshift-gitops
+    application:
+      name: vulnerability-scanner
+      project: default
+      repoURL: https://github.com/your-org/vuln-scanner-platform
+      targetRevision: main
+      path: openshift/
+    syncPolicy:
+      automated:
+        prune: true
+        selfHeal: true
+
+## Backup configuration for OpenShift
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  retention: 30
+  velero:
+    enabled: true  # Use Velero for OpenShift backup
+    namespace: openshift-velero
+  s3:
+    enabled: true
+    endpoint: s3.amazonaws.com
+    bucket: openshift-vuln-scanner-backups
+    region: us-east-1
+  volumeSnapshots:
+    enabled: true
+    snapshotClass: ocs-storagecluster-cephfsplugin-snapclass
+
+## Security policies for OpenShift
+networkPolicies:
+  enabled: true
+  policyTypes:
+    - Ingress
+    - Egress
+  allowedNamespaces:
+    - vuln-scanner-jobs
+    - vuln-monitoring
+    - openshift-monitoring
+    - openshift-ingress
+    - openshift-image-registry
+
+securityContextConstraints:
+  create: true
+  name: vuln-scanner-scc
+  allowPrivilegeEscalation: false
+  runAsUser:
+    type: MustRunAsRange
+    uidRangeMin: 1000
+    uidRangeMax: 65534
+  seLinuxContext:
+    type: MustRunAs
+  fsGroup:
+    type: MustRunAs
+    ranges:
+      - min: 1000
+        max: 65534
+  
+serviceAccounts:
+  create: true
+  annotations:
+    serviceaccounts.openshift.io/oauth-redirectreference.primary: '{"kind":"OAuthRedirectReference","apiVersion":"v1","reference":{"kind":"Route","name":"scanner-api"}}'
+  
+rbac:
+  create: true
+  rules:
+    - apiGroups: ["apps.openshift.io"]
+      resources: ["deploymentconfigs"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["build.openshift.io"]
+      resources: ["buildconfigs", "builds"]
+      verbs: ["get", "list", "watch", "create", "update", "patch"]
+    - apiGroups: ["image.openshift.io"]
+      resources: ["imagestreams", "imagestreamtags"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["route.openshift.io"]
+      resources: ["routes"]
+      verbs: ["get", "list", "watch"]
+
+## Resource quotas for OpenShift projects
+resourceQuotas:
+  enabled: true
+  scanning:
+    requests.cpu: "100"
+    requests.memory: "200Gi"
+    limits.cpu: "200"
+    limits.memory: "400Gi"
+    persistentvolumeclaims: "50"
+    "openshift.io/imagestreams": "20"
+  jobs:
+    requests.cpu: "50"
+    requests.memory: "100Gi"
+    limits.cpu: "100"
+    limits.memory: "200Gi"
+    persistentvolumeclaims: "20"
+
+## Limit ranges for OpenShift projects
+limitRanges:
+  enabled: true
+  container:
+    default:
+      cpu: "2"
+      memory: "2Gi"
+    defaultRequest:
+      cpu: "500m"
+      memory: "512Mi"
+    max:
+      cpu: "4"
+      memory: "8Gi"
+    min:
+      cpu: "100m"
+      memory: "128Mi"
+  pvc:
+    min:
+      storage: "1Gi"
+    max:
+      storage: "500Gi"

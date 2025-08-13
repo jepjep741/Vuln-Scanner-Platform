@@ -1,0 +1,179 @@
+apiVersion: v1
+kind: List
+items:
+# Main scanning project
+- apiVersion: project.openshift.io/v1
+  kind: Project
+  metadata:
+    name: vuln-scanning
+    labels:
+      app: vulnerability-scanner
+      environment: production
+    annotations:
+      openshift.io/description: "Container vulnerability scanning infrastructure"
+      openshift.io/display-name: "Vulnerability Scanning"
+      
+# DefectDojo project
+- apiVersion: project.openshift.io/v1
+  kind: Project
+  metadata:
+    name: defectdojo
+    labels:
+      app: defectdojo
+      environment: production
+    annotations:
+      openshift.io/description: "DefectDojo vulnerability management platform"
+      openshift.io/display-name: "DefectDojo"
+      
+# Monitoring project
+- apiVersion: project.openshift.io/v1
+  kind: Project
+  metadata:
+    name: vuln-monitoring
+    labels:
+      app: monitoring
+      environment: production
+    annotations:
+      openshift.io/description: "Monitoring and alerting for vulnerability scanner"
+      openshift.io/display-name: "Scanner Monitoring"
+      
+# Scanner jobs project
+- apiVersion: project.openshift.io/v1
+  kind: Project
+  metadata:
+    name: scanner-jobs
+    labels:
+      app: scanner-jobs
+      environment: production
+    annotations:
+      openshift.io/description: "Batch scanning jobs execution"
+      openshift.io/display-name: "Scanner Jobs"
+      openshift.io/node-selector: "workload=batch"
+
+---
+# Resource Quotas
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: vuln-scanning-quota
+  namespace: vuln-scanning
+spec:
+  hard:
+    requests.cpu: "50"
+    requests.memory: 100Gi
+    limits.cpu: "100"
+    limits.memory: 200Gi
+    persistentvolumeclaims: "20"
+    pods: "50"
+
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: scanner-jobs-quota
+  namespace: scanner-jobs
+spec:
+  hard:
+    requests.cpu: "100"
+    requests.memory: 200Gi
+    limits.cpu: "200"
+    limits.memory: 400Gi
+    count/jobs.batch: "100"
+    persistentvolumeclaims: "50"
+
+---
+# Limit Ranges
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: vuln-scanning-limits
+  namespace: vuln-scanning
+spec:
+  limits:
+  - default:
+      cpu: "2"
+      memory: 4Gi
+    defaultRequest:
+      cpu: 500m
+      memory: 1Gi
+    max:
+      cpu: "4"
+      memory: 8Gi
+    min:
+      cpu: 100m
+      memory: 128Mi
+    type: Container
+  - max:
+      storage: 100Gi
+    min:
+      storage: 1Gi
+    type: PersistentVolumeClaim
+
+---
+# Network Policies
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: vuln-scanning
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector: {}
+  egress:
+  - to:
+    - podSelector: {}
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: openshift-ingress
+    ports:
+    - protocol: TCP
+      port: 443
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: defectdojo
+  - to:
+    # Allow DNS
+    - namespaceSelector:
+        matchLabels:
+          name: openshift-dns
+    ports:
+    - protocol: UDP
+      port: 53
+
+---
+# Role Bindings for service accounts
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin-binding
+  namespace: vuln-scanning
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+- kind: ServiceAccount
+  name: default
+  namespace: vuln-scanning
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scanner-job-creator
+  namespace: scanner-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+subjects:
+- kind: ServiceAccount
+  name: scan-orchestrator
+  namespace: vuln-scanning

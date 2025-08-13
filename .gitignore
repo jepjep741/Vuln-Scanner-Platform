@@ -1,0 +1,117 @@
+# Binaries and build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/dist/
+/build/
+/bin/
+
+# Dependencies
+/vendor/
+node_modules/
+.venv/
+venv/
+*.egg-info/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment and secrets
+.env
+.env.local
+*.env
+secrets/
+*.key
+*.pem
+*.crt
+*.p12
+*.jks
+
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+terraform.tfvars
+*.tfplan
+tfplan
+
+# Ansible
+*.retry
+ansible/*.log
+
+# Docker
+docker-compose.override.yml
+.dockerignore
+
+# Kubernetes
+kubeconfig
+*.kubeconfig
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.bak
+*.backup
+*.cache
+
+# Test and coverage
+.coverage
+*.cover
+coverage.xml
+coverage.html
+htmlcov/
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# Backup files
+backup/
+backups/
+*.tar.gz
+*.tar.gz.enc
+*.sql
+*.dump
+
+# Scan results (may contain sensitive data)
+scan-results/
+vulnerability-reports/
+*.sarif
+*-report.json
+*-report.html
+
+# MinIO/S3 data
+minio-data/
+.minio.sys/
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+postgres-data/
+mysql-data/
+
+# OS generated files
+Thumbs.db
+.Spotlight-V100
+.Trashes
+
+# Monitoring data
+prometheus-data/
+grafana-data/
+loki-data/
+
+# Custom
+.local/
+.cache/
+private/

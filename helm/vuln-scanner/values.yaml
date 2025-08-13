@@ -1,0 +1,273 @@
+## Global values
+global:
+  storageClass: fast-ssd
+  domain: vuln-scanner.local
+  registry: localhost:5000
+  imagePullPolicy: IfNotPresent
+  
+## Namespace configuration
+namespaces:
+  scanning: vuln-scanning
+  defectdojo: defectdojo
+  monitoring: monitoring
+  jobs: scanner-jobs
+
+## Orchestrator configuration
+orchestrator:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: scan-orchestrator
+    tag: latest
+  service:
+    type: ClusterIP
+    port: 8080
+    metricsPort: 9090
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+  config:
+    logLevel: INFO
+    maxParallelScans: 10
+    scannerTimeout: 3600
+    retryAttempts: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+
+## Scanner configurations
+scanners:
+  trivy:
+    enabled: true
+    image: aquasec/trivy:latest
+    offlineMode: true
+    cacheSize: 10Gi
+    timeout: 600
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+        
+  grype:
+    enabled: true
+    image: anchore/grype:latest
+    dbAutoUpdate: false
+    cacheSize: 5Gi
+    timeout: 600
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+        
+  snyk:
+    enabled: true
+    broker:
+      enabled: true
+      token: "" # Set via secret
+      acceptRules: |
+        [
+          {
+            "method": "GET",
+            "path": "/api/v1/images/*",
+            "origin": "${REGISTRY_URL}"
+          }
+        ]
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+        
+  clair:
+    enabled: true
+    database:
+      type: postgresql
+      host: clair-db
+      port: 5432
+      name: clair
+      sslmode: disable
+    api:
+      port: 6060
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: 2000m
+        memory: 4Gi
+        
+  nuclei:
+    enabled: true
+    image: projectdiscovery/nuclei:latest
+    templatesRepo: https://github.com/projectdiscovery/nuclei-templates
+    updateTemplates: daily
+    timeout: 1200
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+
+## Database configuration
+postgresql:
+  enabled: true
+  auth:
+    database: scandb
+    username: scanuser
+    existingSecret: postgres-secret
+  primary:
+    persistence:
+      enabled: true
+      size: 100Gi
+      storageClass: fast-ssd
+  metrics:
+    enabled: true
+
+## Redis configuration  
+redis:
+  enabled: true
+  auth:
+    enabled: true
+    existingSecret: redis-secret
+  master:
+    persistence:
+      enabled: true
+      size: 50Gi
+      storageClass: fast-ssd
+  metrics:
+    enabled: true
+
+## DefectDojo configuration
+defectdojo:
+  enabled: true
+  django:
+    ingress:
+      enabled: true
+      hostname: defectdojo.local
+      tls: true
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+  celery:
+    worker:
+      replicaCount: 2
+      resources:
+        requests:
+          cpu: 500m
+          memory: 512Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
+  postgresql:
+    enabled: true
+    persistence:
+      size: 100Gi
+  redis:
+    enabled: true
+
+## Monitoring configuration
+monitoring:
+  prometheus:
+    enabled: true
+    retention: 30d
+    storage: 100Gi
+  grafana:
+    enabled: true
+    adminPassword: "" # Set via secret
+    dashboards:
+      enabled: true
+      scannerDashboard: true
+      systemDashboard: true
+      securityDashboard: true
+  loki:
+    enabled: true
+    retention: 7d
+    storage: 200Gi
+  alertmanager:
+    enabled: true
+    config:
+      receivers:
+        - name: 'email'
+          email_configs:
+            - to: 'security-team@your-org.com'
+        - name: 'slack'
+          slack_configs:
+            - api_url: '' # Set via secret
+              channel: '#security-alerts'
+
+## Ingress configuration
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  hosts:
+    - host: scanner.local
+      paths:
+        - path: /
+          pathType: Prefix
+          service: orchestrator
+    - host: defectdojo.local
+      paths:
+        - path: /
+          pathType: Prefix
+          service: defectdojo
+  tls:
+    - secretName: scanner-tls
+      hosts:
+        - scanner.local
+    - secretName: defectdojo-tls
+      hosts:
+        - defectdojo.local
+
+## Backup configuration
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  retention: 30
+  s3:
+    enabled: false
+    endpoint: minio.local:9000
+    bucket: backups
+    region: us-east-1
+  local:
+    enabled: true
+    path: /backup
+    storageSize: 500Gi
+
+## Security policies
+networkPolicies:
+  enabled: true
+  policyTypes:
+    - Ingress
+    - Egress
+
+podSecurityPolicies:
+  enabled: true
+  
+serviceAccounts:
+  create: true
+  
+rbac:
+  create: true

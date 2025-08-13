@@ -1,0 +1,303 @@
+---
+- name: Deploy Vulnerability Scanner Infrastructure
+  hosts: kubernetes_masters
+  become: yes
+  vars:
+    scanner_namespace: vuln-scanning
+    defectdojo_namespace: defectdojo
+    monitoring_namespace: monitoring
+    helm_timeout: 600
+    
+  tasks:
+    - name: Ensure required packages are installed
+      package:
+        name:
+          - python3-pip
+          - git
+          - curl
+        state: present
+        
+    - name: Install Python Kubernetes library
+      pip:
+        name:
+          - kubernetes
+          - openshift
+        executable: pip3
+        
+    - name: Create namespaces
+      kubernetes.core.k8s:
+        name: "{{ item }}"
+        api_version: v1
+        kind: Namespace
+        state: present
+      loop:
+        - "{{ scanner_namespace }}"
+        - "{{ defectdojo_namespace }}"
+        - "{{ monitoring_namespace }}"
+        - scanner-jobs
+        
+    - name: Apply storage classes
+      kubernetes.core.k8s:
+        src: "{{ playbook_dir }}/../../kubernetes/storage-class.yaml"
+        state: present
+        
+    - name: Generate random passwords
+      set_fact:
+        postgres_password: "{{ lookup('password', '/tmp/postgres_password length=32 chars=ascii_letters,digits,punctuation') }}"
+        redis_password: "{{ lookup('password', '/tmp/redis_password length=32 chars=ascii_letters,digits,punctuation') }}"
+        defectdojo_password: "{{ lookup('password', '/tmp/defectdojo_password length=32 chars=ascii_letters,digits,punctuation') }}"
+      no_log: true
+      
+    - name: Create PostgreSQL secret
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: postgres-credentials
+            namespace: "{{ scanner_namespace }}"
+          type: Opaque
+          stringData:
+            username: scanuser
+            password: "{{ postgres_password }}"
+      no_log: true
+      
+    - name: Create Redis secret
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: redis-credentials
+            namespace: "{{ scanner_namespace }}"
+          type: Opaque
+          stringData:
+            password: "{{ redis_password }}"
+      no_log: true
+      
+    - name: Create Snyk Broker secret
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: snyk-broker-token
+            namespace: "{{ scanner_namespace }}"
+          type: Opaque
+          stringData:
+            token: "{{ snyk_broker_token }}"
+      no_log: true
+      when: snyk_broker_token is defined
+      
+    - name: Deploy Redis
+      kubernetes.core.k8s:
+        src: "{{ playbook_dir }}/../../kubernetes/redis/deployment.yaml"
+        state: present
+        namespace: "{{ scanner_namespace }}"
+        
+    - name: Deploy PostgreSQL
+      kubernetes.core.helm:
+        name: postgres
+        chart_ref: bitnami/postgresql
+        release_namespace: "{{ scanner_namespace }}"
+        create_namespace: true
+        values:
+          auth:
+            database: scandb
+            username: scanuser
+            existingSecret: postgres-credentials
+          primary:
+            persistence:
+              enabled: true
+              size: 100Gi
+              storageClass: fast-ssd
+          metrics:
+            enabled: true
+        wait: true
+        wait_timeout: "{{ helm_timeout }}s"
+        
+    - name: Deploy scan orchestrator
+      kubernetes.core.k8s:
+        src: "{{ item }}"
+        state: present
+        namespace: "{{ scanner_namespace }}"
+      loop:
+        - "{{ playbook_dir }}/../../kubernetes/orchestrator/configmap.yaml"
+        - "{{ playbook_dir }}/../../kubernetes/orchestrator/deployment.yaml"
+        
+    - name: Deploy Snyk Broker
+      kubernetes.core.k8s:
+        src: "{{ playbook_dir }}/../../kubernetes/scanners/snyk-broker.yaml"
+        state: present
+        namespace: "{{ scanner_namespace }}"
+      when: enable_snyk | default(true)
+      
+    - name: Add DefectDojo Helm repository
+      kubernetes.core.helm_repository:
+        name: defectdojo
+        repo_url: https://raw.githubusercontent.com/DefectDojo/django-DefectDojo/helm-charts
+        
+    - name: Deploy DefectDojo
+      kubernetes.core.helm:
+        name: defectdojo
+        chart_ref: defectdojo/defectdojo
+        release_namespace: "{{ defectdojo_namespace }}"
+        create_namespace: true
+        values:
+          createSecret: true
+          django:
+            ingress:
+              enabled: true
+              hostname: "defectdojo.{{ base_domain | default('local') }}"
+            admin:
+              password: "{{ defectdojo_password }}"
+          postgresql:
+            enabled: true
+            persistence:
+              size: 100Gi
+          redis:
+            enabled: true
+        wait: true
+        wait_timeout: "{{ helm_timeout }}s"
+        
+    - name: Wait for DefectDojo to be ready
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: defectdojo-django
+        namespace: "{{ defectdojo_namespace }}"
+      register: defectdojo_deployment
+      until: defectdojo_deployment.resources[0].status.readyReplicas == defectdojo_deployment.resources[0].spec.replicas
+      retries: 60
+      delay: 10
+      
+    - name: Get DefectDojo API token
+      uri:
+        url: "http://defectdojo-django.{{ defectdojo_namespace }}.svc.cluster.local:8080/api/v2/api-token-auth/"
+        method: POST
+        body_format: json
+        body:
+          username: admin
+          password: "{{ defectdojo_password }}"
+      register: defectdojo_token
+      no_log: true
+      
+    - name: Store DefectDojo API token as secret
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: defectdojo-api
+            namespace: "{{ scanner_namespace }}"
+          type: Opaque
+          stringData:
+            api-key: "{{ defectdojo_token.json.token }}"
+      no_log: true
+      
+    - name: Configure DefectDojo products and engagements
+      uri:
+        url: "http://defectdojo-django.{{ defectdojo_namespace }}.svc.cluster.local:8080/api/v2/products/"
+        method: POST
+        headers:
+          Authorization: "Token {{ defectdojo_token.json.token }}"
+        body_format: json
+        body:
+          name: "Container Images"
+          description: "Vulnerability scanning for container images"
+          prod_type: 1
+      register: product_result
+      
+    - name: Create engagement in DefectDojo
+      uri:
+        url: "http://defectdojo-django.{{ defectdojo_namespace }}.svc.cluster.local:8080/api/v2/engagements/"
+        method: POST
+        headers:
+          Authorization: "Token {{ defectdojo_token.json.token }}"
+        body_format: json
+        body:
+          name: "Continuous Scanning"
+          product: "{{ product_result.json.id }}"
+          target_start: "{{ ansible_date_time.date }}"
+          target_end: "{{ (ansible_date_time.epoch | int + 31536000) | strftime('%Y-%m-%d') }}"
+          engagement_type: "CI/CD"
+          status: "In Progress"
+      
+    - name: Deploy Prometheus monitoring stack
+      kubernetes.core.helm:
+        name: kube-prometheus-stack
+        chart_ref: prometheus-community/kube-prometheus-stack
+        release_namespace: "{{ monitoring_namespace }}"
+        create_namespace: true
+        values:
+          prometheus:
+            prometheusSpec:
+              retention: 30d
+              storageSpec:
+                volumeClaimTemplate:
+                  spec:
+                    storageClassName: fast-ssd
+                    resources:
+                      requests:
+                        storage: 100Gi
+          grafana:
+            adminPassword: "{{ lookup('password', '/tmp/grafana_password length=32') }}"
+            persistence:
+              enabled: true
+              size: 10Gi
+          alertmanager:
+            alertmanagerSpec:
+              storage:
+                volumeClaimTemplate:
+                  spec:
+                    storageClassName: fast-ssd
+                    resources:
+                      requests:
+                        storage: 10Gi
+        wait: true
+        wait_timeout: "{{ helm_timeout }}s"
+        
+    - name: Create scanner CronJobs
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: batch/v1
+          kind: CronJob
+          metadata:
+            name: "scheduled-scan-{{ item.name }}"
+            namespace: scanner-jobs
+          spec:
+            schedule: "{{ item.schedule }}"
+            jobTemplate:
+              spec:
+                template:
+                  spec:
+                    restartPolicy: OnFailure
+                    containers:
+                    - name: trigger
+                      image: curlimages/curl:latest
+                      command:
+                      - sh
+                      - -c
+                      - |
+                        curl -X POST http://scan-orchestrator-service.{{ scanner_namespace }}.svc.cluster.local:8080/api/v1/scans \
+                          -H "Content-Type: application/json" \
+                          -d '{"image": "{{ item.image }}", "scanners": {{ item.scanners | to_json }}}'
+      loop:
+        - name: daily-base-images
+          schedule: "0 2 * * *"
+          image: "*/base:*"
+          scanners: ["trivy", "grype", "snyk"]
+        - name: weekly-full-scan
+          schedule: "0 3 * * 0"
+          image: "*:*"
+          scanners: ["trivy", "grype", "snyk", "clair", "nuclei"]
+          
+    - name: Output deployment information
+      debug:
+        msg:
+          - "Deployment completed successfully!"
+          - "DefectDojo URL: http://defectdojo.{{ base_domain | default('local') }}"
+          - "DefectDojo Admin Password: {{ defectdojo_password }}"
+          - "Grafana URL: http://grafana.{{ base_domain | default('local') }}"
+          - "Grafana Admin Password: {{ lookup('password', '/tmp/grafana_password length=32') }}"
+          - "Orchestrator API: http://scanner.{{ base_domain | default('local') }}/api/v1"

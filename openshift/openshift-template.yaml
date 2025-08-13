@@ -1,0 +1,350 @@
+apiVersion: template.openshift.io/v1
+kind: Template
+metadata:
+  name: vulnerability-scanner
+  namespace: openshift
+  annotations:
+    openshift.io/display-name: "Vulnerability Scanner Platform"
+    description: "Complete vulnerability scanning solution with DefectDojo integration for OpenShift"
+    tags: "security,scanning,defectdojo"
+    iconClass: "icon-shield"
+    openshift.io/long-description: "This template deploys a comprehensive vulnerability scanning platform"
+    openshift.io/provider-display-name: "Security Team"
+    openshift.io/documentation-url: "https://github.com/your-org/vuln-scanner-platform"
+    openshift.io/support-url: "https://github.com/your-org/vuln-scanner-platform/issues"
+message: "The vulnerability scanner has been deployed. Access the API at https://${ROUTE_HOST}"
+labels:
+  template: vulnerability-scanner
+  app: vulnerability-scanner
+
+parameters:
+- name: PROJECT_NAME
+  displayName: Project Name
+  description: The name of the OpenShift project
+  value: vuln-scanning
+  required: true
+
+- name: ROUTE_HOST
+  displayName: Route Hostname
+  description: Hostname for the scanner API route
+  value: scanner-api.apps.example.com
+  required: true
+
+- name: SNYK_BROKER_TOKEN
+  displayName: Snyk Broker Token
+  description: Token for Snyk Broker authentication
+  required: false
+  
+- name: DEFECTDOJO_ADMIN_PASSWORD
+  displayName: DefectDojo Admin Password
+  description: Admin password for DefectDojo
+  generate: expression
+  from: "[a-zA-Z0-9]{16}"
+
+- name: POSTGRES_PASSWORD
+  displayName: PostgreSQL Password
+  description: Password for PostgreSQL database
+  generate: expression
+  from: "[a-zA-Z0-9]{16}"
+
+- name: REDIS_PASSWORD
+  displayName: Redis Password
+  description: Password for Redis
+  generate: expression
+  from: "[a-zA-Z0-9]{16}"
+
+- name: ORCHESTRATOR_REPLICAS
+  displayName: Orchestrator Replicas
+  description: Number of orchestrator replicas
+  value: "2"
+
+- name: STORAGE_CLASS
+  displayName: Storage Class
+  description: Storage class for persistent volumes
+  value: "ocs-storagecluster-ceph-rbd"
+
+- name: ENABLE_MONITORING
+  displayName: Enable Monitoring
+  description: Enable Prometheus monitoring
+  value: "true"
+
+- name: CPU_REQUEST
+  displayName: CPU Request
+  description: CPU request for orchestrator
+  value: "500m"
+
+- name: CPU_LIMIT
+  displayName: CPU Limit
+  description: CPU limit for orchestrator
+  value: "2000m"
+
+- name: MEMORY_REQUEST
+  displayName: Memory Request
+  description: Memory request for orchestrator
+  value: "512Mi"
+
+- name: MEMORY_LIMIT
+  displayName: Memory Limit
+  description: Memory limit for orchestrator
+  value: "2Gi"
+
+objects:
+# ServiceAccount
+- apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: scan-orchestrator
+    namespace: ${PROJECT_NAME}
+    labels:
+      app: scan-orchestrator
+
+# Secret for PostgreSQL
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: postgresql-secret
+    namespace: ${PROJECT_NAME}
+  type: Opaque
+  stringData:
+    username: scanuser
+    password: ${POSTGRES_PASSWORD}
+
+# Secret for Redis
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: redis-secret
+    namespace: ${PROJECT_NAME}
+  type: Opaque
+  stringData:
+    password: ${REDIS_PASSWORD}
+
+# Secret for Snyk Broker
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: snyk-broker-token
+    namespace: ${PROJECT_NAME}
+  type: Opaque
+  stringData:
+    token: ${SNYK_BROKER_TOKEN}
+
+# ConfigMap for Orchestrator
+- apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orchestrator-config
+    namespace: ${PROJECT_NAME}
+  data:
+    config.yaml: |
+      server:
+        port: 8080
+        metrics_port: 9090
+      database:
+        host: postgresql.${PROJECT_NAME}.svc.cluster.local
+        port: 5432
+        name: scandb
+      redis:
+        host: redis.${PROJECT_NAME}.svc.cluster.local
+        port: 6379
+      scanners:
+        trivy:
+          enabled: true
+        grype:
+          enabled: true
+        snyk:
+          enabled: true
+          broker_url: http://snyk-broker:8000
+        clair:
+          enabled: true
+        nuclei:
+          enabled: true
+
+# PersistentVolumeClaim for PostgreSQL
+- apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: postgresql-pvc
+    namespace: ${PROJECT_NAME}
+  spec:
+    accessModes:
+    - ReadWriteOnce
+    resources:
+      requests:
+        storage: 100Gi
+    storageClassName: ${STORAGE_CLASS}
+
+# PersistentVolumeClaim for Redis
+- apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: redis-pvc
+    namespace: ${PROJECT_NAME}
+  spec:
+    accessModes:
+    - ReadWriteOnce
+    resources:
+      requests:
+        storage: 50Gi
+    storageClassName: ${STORAGE_CLASS}
+
+# DeploymentConfig for Orchestrator
+- apiVersion: apps.openshift.io/v1
+  kind: DeploymentConfig
+  metadata:
+    name: scan-orchestrator
+    namespace: ${PROJECT_NAME}
+    labels:
+      app: scan-orchestrator
+  spec:
+    replicas: ${{ORCHESTRATOR_REPLICAS}}
+    selector:
+      app: scan-orchestrator
+    template:
+      metadata:
+        labels:
+          app: scan-orchestrator
+      spec:
+        serviceAccountName: scan-orchestrator
+        containers:
+        - name: orchestrator
+          image: scan-orchestrator:latest
+          ports:
+          - containerPort: 8080
+            name: http
+          - containerPort: 9090
+            name: metrics
+          env:
+          - name: POSTGRES_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: postgresql-secret
+                key: password
+          - name: REDIS_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: redis-secret
+                key: password
+          resources:
+            requests:
+              cpu: ${CPU_REQUEST}
+              memory: ${MEMORY_REQUEST}
+            limits:
+              cpu: ${CPU_LIMIT}
+              memory: ${MEMORY_LIMIT}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+          - name: config
+            mountPath: /etc/orchestrator
+        volumes:
+        - name: config
+          configMap:
+            name: orchestrator-config
+    triggers:
+    - type: ConfigChange
+    - type: ImageChange
+      imageChangeParams:
+        automatic: true
+        containerNames:
+        - orchestrator
+        from:
+          kind: ImageStreamTag
+          name: scan-orchestrator:latest
+
+# Service for Orchestrator
+- apiVersion: v1
+  kind: Service
+  metadata:
+    name: scan-orchestrator-service
+    namespace: ${PROJECT_NAME}
+    labels:
+      app: scan-orchestrator
+    annotations:
+      prometheus.io/scrape: "true"
+      prometheus.io/port: "9090"
+      prometheus.io/path: "/metrics"
+  spec:
+    selector:
+      app: scan-orchestrator
+    ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+    type: ClusterIP
+
+# Route for Orchestrator
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: scan-orchestrator
+    namespace: ${PROJECT_NAME}
+    labels:
+      app: scan-orchestrator
+  spec:
+    host: ${ROUTE_HOST}
+    to:
+      kind: Service
+      name: scan-orchestrator-service
+    port:
+      targetPort: http
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+
+# HorizontalPodAutoscaler
+- apiVersion: autoscaling/v2
+  kind: HorizontalPodAutoscaler
+  metadata:
+    name: scan-orchestrator-hpa
+    namespace: ${PROJECT_NAME}
+  spec:
+    scaleTargetRef:
+      apiVersion: apps.openshift.io/v1
+      kind: DeploymentConfig
+      name: scan-orchestrator
+    minReplicas: ${{ORCHESTRATOR_REPLICAS}}
+    maxReplicas: 10
+    metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+# ServiceMonitor for Prometheus
+- apiVersion: monitoring.coreos.com/v1
+  kind: ServiceMonitor
+  metadata:
+    name: scan-orchestrator
+    namespace: ${PROJECT_NAME}
+    labels:
+      app: scan-orchestrator
+  spec:
+    selector:
+      matchLabels:
+        app: scan-orchestrator
+    endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics

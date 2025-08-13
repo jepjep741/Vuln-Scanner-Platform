@@ -1,0 +1,280 @@
+stages:
+  - build
+  - test
+  - scan
+  - deploy
+  - verify
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  REGISTRY: ${CI_REGISTRY}
+  ORCHESTRATOR_IMAGE: ${CI_REGISTRY_IMAGE}/orchestrator
+  SCANNER_IMAGE: ${CI_REGISTRY_IMAGE}/scanner
+  KUBERNETES_NAMESPACE: vuln-scanning
+  HELM_CHART_VERSION: ${CI_COMMIT_TAG}
+
+# Build Stage
+build:orchestrator:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  before_script:
+    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
+  script:
+    - docker build -t ${ORCHESTRATOR_IMAGE}:${CI_COMMIT_SHA} -f docker/orchestrator/Dockerfile .
+    - docker tag ${ORCHESTRATOR_IMAGE}:${CI_COMMIT_SHA} ${ORCHESTRATOR_IMAGE}:latest
+    - docker push ${ORCHESTRATOR_IMAGE}:${CI_COMMIT_SHA}
+    - docker push ${ORCHESTRATOR_IMAGE}:latest
+  only:
+    - main
+    - develop
+    - tags
+
+build:scanners:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  parallel:
+    matrix:
+      - SCANNER: [trivy, grype, nuclei]
+  before_script:
+    - docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
+  script:
+    - docker build -t ${SCANNER_IMAGE}-${SCANNER}:${CI_COMMIT_SHA} -f docker/scanners/${SCANNER}/Dockerfile .
+    - docker tag ${SCANNER_IMAGE}-${SCANNER}:${CI_COMMIT_SHA} ${SCANNER_IMAGE}-${SCANNER}:latest
+    - docker push ${SCANNER_IMAGE}-${SCANNER}:${CI_COMMIT_SHA}
+    - docker push ${SCANNER_IMAGE}-${SCANNER}:latest
+  only:
+    - main
+    - develop
+    - tags
+
+# Test Stage
+test:unit:
+  stage: test
+  image: golang:1.20
+  script:
+    - cd src/orchestrator
+    - go test -v -coverprofile=coverage.out ./...
+    - go tool cover -html=coverage.out -o coverage.html
+  artifacts:
+    paths:
+      - src/orchestrator/coverage.html
+    expire_in: 1 week
+  coverage: '/total:\s+\(statements\)\s+(\d+.\d+)%/'
+
+test:integration:
+  stage: test
+  image: docker:latest
+  services:
+    - docker:dind
+    - redis:latest
+    - postgres:14
+  variables:
+    POSTGRES_DB: testdb
+    POSTGRES_USER: testuser
+    POSTGRES_PASSWORD: testpass
+    REDIS_HOST: redis
+  script:
+    - apk add --no-cache docker-compose
+    - docker-compose -f docker-compose.test.yml up -d
+    - sleep 30
+    - docker-compose -f docker-compose.test.yml run tests
+    - docker-compose -f docker-compose.test.yml down
+  only:
+    - main
+    - develop
+
+# Security Scan Stage
+scan:trivy:
+  stage: scan
+  image: aquasec/trivy:latest
+  script:
+    - trivy fs --severity HIGH,CRITICAL --no-progress --format json -o trivy-report.json .
+    - trivy image --severity HIGH,CRITICAL --no-progress ${ORCHESTRATOR_IMAGE}:${CI_COMMIT_SHA}
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+  allow_failure: true
+
+scan:sonarqube:
+  stage: scan
+  image: sonarsource/sonar-scanner-cli:latest
+  variables:
+    SONAR_HOST_URL: ${SONAR_HOST}
+    SONAR_TOKEN: ${SONAR_TOKEN}
+  script:
+    - sonar-scanner 
+      -Dsonar.projectKey=vuln-scanner
+      -Dsonar.sources=.
+      -Dsonar.host.url=${SONAR_HOST_URL}
+      -Dsonar.login=${SONAR_TOKEN}
+  only:
+    - main
+    - develop
+
+scan:dependency:
+  stage: scan
+  image: owasp/dependency-check:latest
+  script:
+    - /usr/share/dependency-check/bin/dependency-check.sh 
+      --scan . 
+      --format JSON 
+      --out dependency-check-report.json
+      --suppression dependency-check-suppression.xml
+  artifacts:
+    reports:
+      dependency_scanning: dependency-check-report.json
+  allow_failure: true
+
+# Deploy Stage
+deploy:dev:
+  stage: deploy
+  image: alpine/helm:latest
+  environment:
+    name: development
+    url: https://dev-scanner.${BASE_DOMAIN}
+  before_script:
+    - apk add --no-cache kubectl
+    - kubectl config set-cluster k8s --server="${K8S_DEV_URL}"
+    - kubectl config set-credentials gitlab --token="${K8S_DEV_TOKEN}"
+    - kubectl config set-context default --cluster=k8s --user=gitlab
+    - kubectl config use-context default
+  script:
+    - helm dependency update helm/vuln-scanner
+    - |
+      helm upgrade --install vuln-scanner helm/vuln-scanner \
+        --namespace ${KUBERNETES_NAMESPACE} \
+        --create-namespace \
+        --set global.registry=${CI_REGISTRY_IMAGE} \
+        --set orchestrator.image.tag=${CI_COMMIT_SHA} \
+        --set-string snyk.broker.token=${SNYK_BROKER_TOKEN_DEV} \
+        --values helm/vuln-scanner/values-dev.yaml \
+        --wait --timeout 10m
+  only:
+    - develop
+
+deploy:staging:
+  stage: deploy
+  image: alpine/helm:latest
+  environment:
+    name: staging
+    url: https://staging-scanner.${BASE_DOMAIN}
+  before_script:
+    - apk add --no-cache kubectl
+    - kubectl config set-cluster k8s --server="${K8S_STAGING_URL}"
+    - kubectl config set-credentials gitlab --token="${K8S_STAGING_TOKEN}"
+    - kubectl config set-context default --cluster=k8s --user=gitlab
+    - kubectl config use-context default
+  script:
+    - helm dependency update helm/vuln-scanner
+    - |
+      helm upgrade --install vuln-scanner helm/vuln-scanner \
+        --namespace ${KUBERNETES_NAMESPACE} \
+        --create-namespace \
+        --set global.registry=${CI_REGISTRY_IMAGE} \
+        --set orchestrator.image.tag=${CI_COMMIT_SHA} \
+        --set-string snyk.broker.token=${SNYK_BROKER_TOKEN_STAGING} \
+        --values helm/vuln-scanner/values-staging.yaml \
+        --wait --timeout 10m
+  only:
+    - main
+
+deploy:production:
+  stage: deploy
+  image: alpine/helm:latest
+  environment:
+    name: production
+    url: https://scanner.${BASE_DOMAIN}
+  before_script:
+    - apk add --no-cache kubectl
+    - kubectl config set-cluster k8s --server="${K8S_PROD_URL}"
+    - kubectl config set-credentials gitlab --token="${K8S_PROD_TOKEN}"
+    - kubectl config set-context default --cluster=k8s --user=gitlab
+    - kubectl config use-context default
+  script:
+    - helm dependency update helm/vuln-scanner
+    - |
+      helm upgrade --install vuln-scanner helm/vuln-scanner \
+        --namespace ${KUBERNETES_NAMESPACE} \
+        --create-namespace \
+        --set global.registry=${CI_REGISTRY_IMAGE} \
+        --set orchestrator.image.tag=${CI_COMMIT_TAG} \
+        --set-string snyk.broker.token=${SNYK_BROKER_TOKEN_PROD} \
+        --values helm/vuln-scanner/values-prod.yaml \
+        --wait --timeout 10m
+  only:
+    - tags
+  when: manual
+
+# Verify Stage
+verify:smoke-test:
+  stage: verify
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      echo "Testing orchestrator health endpoint..."
+      curl -f http://scanner.${BASE_DOMAIN}/health || exit 1
+      
+      echo "Testing DefectDojo connectivity..."
+      curl -f http://defectdojo.${BASE_DOMAIN}/api/v2/test/ \
+        -H "Authorization: Token ${DEFECTDOJO_API_TOKEN}" || exit 1
+      
+      echo "Triggering test scan..."
+      SCAN_ID=$(curl -X POST http://scanner.${BASE_DOMAIN}/api/v1/scans \
+        -H "Content-Type: application/json" \
+        -d '{"image": "alpine:latest", "scanners": ["trivy"]}' | jq -r '.scan_id')
+      
+      echo "Waiting for scan completion..."
+      for i in {1..60}; do
+        STATUS=$(curl -s http://scanner.${BASE_DOMAIN}/api/v1/scans/${SCAN_ID} | jq -r '.status')
+        if [ "$STATUS" = "completed" ]; then
+          echo "Scan completed successfully!"
+          exit 0
+        elif [ "$STATUS" = "failed" ]; then
+          echo "Scan failed!"
+          exit 1
+        fi
+        sleep 10
+      done
+      echo "Scan timeout!"
+      exit 1
+  needs:
+    - deploy:dev
+    - deploy:staging
+  except:
+    - tags
+
+verify:performance:
+  stage: verify
+  image: grafana/k6:latest
+  script:
+    - k6 run tests/performance/load-test.js --out json=k6-results.json
+  artifacts:
+    reports:
+      performance: k6-results.json
+  only:
+    - main
+  allow_failure: true
+
+# Rollback job
+rollback:
+  stage: deploy
+  image: alpine/helm:latest
+  before_script:
+    - apk add --no-cache kubectl
+    - kubectl config set-cluster k8s --server="${K8S_URL}"
+    - kubectl config set-credentials gitlab --token="${K8S_TOKEN}"
+    - kubectl config set-context default --cluster=k8s --user=gitlab
+    - kubectl config use-context default
+  script:
+    - helm rollback vuln-scanner -n ${KUBERNETES_NAMESPACE}
+  when: manual
+  only:
+    - main
+    - tags

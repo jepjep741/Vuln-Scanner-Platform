@@ -1,0 +1,51 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: vuln-staging
+
+namePrefix: staging-
+nameSuffix: ""
+
+bases:
+- ../../
+
+replicas:
+- name: scan-orchestrator
+  count: 2
+
+- name: redis
+  count: 1
+
+- name: postgresql
+  count: 1
+
+patchesStrategicMerge:
+- deployment-staging.yaml
+- routes-staging.yaml
+- monitoring-staging.yaml
+
+configMapGenerator:
+- name: environment-config
+  behavior: merge
+  literals:
+  - ENV=staging
+  - LOG_LEVEL=info
+  - SCAN_TIMEOUT=600
+  - ENABLE_PROFILING=false
+  - METRICS_ENABLED=true
+  - CACHE_TTL=3600
+
+images:
+- name: scan-orchestrator
+  newTag: staging-v1.0.0
+
+- name: trivy-scanner
+  newTag: staging-v1.0.0
+
+- name: grype-scanner
+  newTag: staging-v1.0.0
+
+resources:
+- resources-limits-staging.yaml
+- network-policy-staging.yaml
+- service-monitor-staging.yaml

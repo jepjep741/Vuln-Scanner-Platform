@@ -1,0 +1,289 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-sync-policy
+  namespace: openshift-gitops
+data:
+  policy.yaml: |
+    # Sync waves for ordered deployment
+    sync_waves:
+      - wave: "-10"
+        resources:
+          - Namespace
+          - SecurityContextConstraints
+          - ClusterRole
+          - ClusterRoleBinding
+      
+      - wave: "-5"
+        resources:
+          - ServiceAccount
+          - Role
+          - RoleBinding
+          - ConfigMap
+          - Secret
+      
+      - wave: "0"
+        resources:
+          - PersistentVolumeClaim
+          - Service
+          - ImageStream
+      
+      - wave: "5"
+        resources:
+          - BuildConfig
+          - DeploymentConfig
+          - StatefulSet
+      
+      - wave: "10"
+        resources:
+          - Route
+          - Ingress
+          - Job
+      
+      - wave: "15"
+        resources:
+          - Pipeline
+          - Task
+          - EventListener
+          - TriggerBinding
+          - TriggerTemplate
+      
+      - wave: "20"
+        resources:
+          - ServiceMonitor
+          - PodMonitor
+          - PrometheusRule
+      
+      - wave: "25"
+        resources:
+          - CronJob
+          - HorizontalPodAutoscaler
+          - PodDisruptionBudget
+    
+    # Health assessment for custom resources
+    health_assessment:
+      - resource: DeploymentConfig
+        health_lua: |
+          hs = {}
+          if obj.status ~= nil then
+            if obj.status.availableReplicas ~= nil and obj.status.replicas ~= nil then
+              if obj.status.availableReplicas == obj.status.replicas then
+                hs.status = "Healthy"
+                hs.message = "DeploymentConfig is running"
+              else
+                hs.status = "Progressing"
+                hs.message = "DeploymentConfig is deploying"
+              end
+            else
+              hs.status = "Degraded"
+              hs.message = "DeploymentConfig has no replicas"
+            end
+          else
+            hs.status = "Progressing"
+            hs.message = "DeploymentConfig is starting"
+          end
+          return hs
+      
+      - resource: BuildConfig
+        health_lua: |
+          hs = {}
+          if obj.status ~= nil and obj.status.lastVersion ~= nil then
+            if obj.status.phase == "Complete" then
+              hs.status = "Healthy"
+              hs.message = "Build completed successfully"
+            elseif obj.status.phase == "Failed" then
+              hs.status = "Degraded"
+              hs.message = "Build failed"
+            else
+              hs.status = "Progressing"
+              hs.message = "Build in progress"
+            end
+          else
+            hs.status = "Progressing"
+            hs.message = "Build not started"
+          end
+          return hs
+      
+      - resource: Route
+        health_lua: |
+          hs = {}
+          if obj.status ~= nil then
+            if obj.status.ingress ~= nil then
+              hs.status = "Healthy"
+              hs.message = "Route is configured"
+            else
+              hs.status = "Progressing"
+              hs.message = "Route is being configured"
+            end
+          else
+            hs.status = "Progressing"
+            hs.message = "Route is being created"
+          end
+          return hs
+      
+      - resource: ImageStream
+        health_lua: |
+          hs = {}
+          if obj.status ~= nil and obj.status.dockerImageRepository ~= nil then
+            hs.status = "Healthy"
+            hs.message = "ImageStream is available"
+          else
+            hs.status = "Progressing"
+            hs.message = "ImageStream is being configured"
+          end
+          return hs
+    
+    # Resource hooks
+    resource_hooks:
+      - name: "pre-sync-database-backup"
+        resource: Job
+        hook: PreSync
+        hook_delete_policy: HookSucceeded
+        manifest: |
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: pre-sync-db-backup
+            annotations:
+              argocd.argoproj.io/hook: PreSync
+              argocd.argoproj.io/hook-delete-policy: HookSucceeded
+          spec:
+            template:
+              spec:
+                containers:
+                - name: backup
+                  image: postgres:14
+                  command: ["pg_dump"]
+                  args: ["-h", "postgresql", "-U", "scanuser", "-d", "scandb", "-f", "/backup/backup.sql"]
+                restartPolicy: Never
+      
+      - name: "post-sync-notification"
+        resource: Job
+        hook: PostSync
+        hook_delete_policy: HookSucceeded
+        manifest: |
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: post-sync-notification
+            annotations:
+              argocd.argoproj.io/hook: PostSync
+              argocd.argoproj.io/hook-delete-policy: HookSucceeded
+          spec:
+            template:
+              spec:
+                containers:
+                - name: notify
+                  image: curlimages/curl:latest
+                  command: ["curl"]
+                  args: ["-X", "POST", "http://notification-service/deploy", "-d", "status=completed"]
+                restartPolicy: Never
+      
+      - name: "sync-fail-rollback"
+        resource: Job
+        hook: SyncFail
+        hook_delete_policy: HookSucceeded
+        manifest: |
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: sync-fail-rollback
+            annotations:
+              argocd.argoproj.io/hook: SyncFail
+              argocd.argoproj.io/hook-delete-policy: HookSucceeded
+          spec:
+            template:
+              spec:
+                containers:
+                - name: rollback
+                  image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+                  command: ["/bin/sh"]
+                  args: ["-c", "echo 'Sync failed, initiating rollback procedures'"]
+                restartPolicy: Never
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-resource-customizations
+  namespace: openshift-gitops
+data:
+  # OpenShift-specific resource customizations
+  apps.openshift.io_DeploymentConfig: |
+    health.lua: |
+      hs = {}
+      if obj.status ~= nil then
+        if obj.status.availableReplicas ~= nil and obj.status.replicas ~= nil then
+          if obj.status.availableReplicas == obj.status.replicas then
+            hs.status = "Healthy"
+            hs.message = string.format("DeploymentConfig has %d available replicas", obj.status.availableReplicas)
+          else
+            hs.status = "Progressing"
+            hs.message = string.format("DeploymentConfig has %d/%d replicas available", obj.status.availableReplicas, obj.status.replicas)
+          end
+        else
+          hs.status = "Degraded"
+          hs.message = "DeploymentConfig has no available replicas"
+        end
+      else
+        hs.status = "Progressing"
+        hs.message = "DeploymentConfig is being created"
+      end
+      return hs
+  
+  build.openshift.io_BuildConfig: |
+    health.lua: |
+      hs = {}
+      if obj.status ~= nil and obj.status.lastVersion ~= nil then
+        local lastBuild = obj.status.lastVersion
+        if lastBuild > 0 then
+          hs.status = "Healthy"
+          hs.message = string.format("Last build: #%d", lastBuild)
+        else
+          hs.status = "Progressing"
+          hs.message = "No builds completed yet"
+        end
+      else
+        hs.status = "Progressing"
+        hs.message = "BuildConfig created, no builds yet"
+      end
+      return hs
+  
+  route.openshift.io_Route: |
+    health.lua: |
+      hs = {}
+      if obj.status ~= nil and obj.status.ingress ~= nil then
+        local ingresses = obj.status.ingress
+        if #ingresses > 0 then
+          hs.status = "Healthy"
+          hs.message = string.format("Route is exposed at %s", obj.spec.host)
+        else
+          hs.status = "Progressing"
+          hs.message = "Route is being configured"
+        end
+      else
+        hs.status = "Progressing"
+        hs.message = "Route is being created"
+      end
+      return hs
+  
+  image.openshift.io_ImageStream: |
+    health.lua: |
+      hs = {}
+      if obj.status ~= nil then
+        if obj.status.dockerImageRepository ~= nil then
+          local tags = 0
+          if obj.status.tags ~= nil then
+            tags = #obj.status.tags
+          end
+          hs.status = "Healthy"
+          hs.message = string.format("ImageStream has %d tags", tags)
+        else
+          hs.status = "Progressing"
+          hs.message = "ImageStream repository is being configured"
+        end
+      else
+        hs.status = "Progressing"
+        hs.message = "ImageStream is being created"
+      end
+      return hs

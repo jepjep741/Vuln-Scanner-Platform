@@ -1,0 +1,237 @@
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: vulnerability-scanner-pipeline
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+spec:
+  description: Pipeline for scanning container images for vulnerabilities
+  
+  params:
+  - name: IMAGE_URL
+    type: string
+    description: The container image to scan
+  - name: IMAGE_TAG
+    type: string
+    default: latest
+    description: The tag of the image to scan
+  - name: SCANNERS
+    type: array
+    default:
+    - trivy
+    - grype
+    - snyk
+    description: List of scanners to use
+  - name: DEFECTDOJO_UPLOAD
+    type: string
+    default: "true"
+    description: Whether to upload results to DefectDojo
+  - name: SEVERITY_THRESHOLD
+    type: string
+    default: HIGH
+    description: Minimum severity to fail the pipeline
+  
+  workspaces:
+  - name: shared-workspace
+    description: Workspace for scan results
+  - name: docker-credentials
+    optional: true
+    description: Docker registry credentials
+  
+  tasks:
+  # Task 1: Initialize scan
+  - name: init-scan
+    taskRef:
+      name: init-scan-task
+    params:
+    - name: IMAGE_URL
+      value: $(params.IMAGE_URL)
+    - name: IMAGE_TAG
+      value: $(params.IMAGE_TAG)
+    workspaces:
+    - name: output
+      workspace: shared-workspace
+  
+  # Task 2: Run Trivy scan
+  - name: trivy-scan
+    runAfter:
+    - init-scan
+    when:
+    - input: "$(params.SCANNERS[*])"
+      operator: in
+      values: ["trivy"]
+    taskRef:
+      name: trivy-scan-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 3: Run Grype scan
+  - name: grype-scan
+    runAfter:
+    - init-scan
+    when:
+    - input: "$(params.SCANNERS[*])"
+      operator: in
+      values: ["grype"]
+    taskRef:
+      name: grype-scan-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 4: Run Snyk scan
+  - name: snyk-scan
+    runAfter:
+    - init-scan
+    when:
+    - input: "$(params.SCANNERS[*])"
+      operator: in
+      values: ["snyk"]
+    taskRef:
+      name: snyk-scan-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 5: Run Clair scan
+  - name: clair-scan
+    runAfter:
+    - init-scan
+    when:
+    - input: "$(params.SCANNERS[*])"
+      operator: in
+      values: ["clair"]
+    taskRef:
+      name: clair-scan-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 6: Run Nuclei scan
+  - name: nuclei-scan
+    runAfter:
+    - init-scan
+    when:
+    - input: "$(params.SCANNERS[*])"
+      operator: in
+      values: ["nuclei"]
+    taskRef:
+      name: nuclei-scan-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 7: Aggregate results
+  - name: aggregate-results
+    runAfter:
+    - trivy-scan
+    - grype-scan
+    - snyk-scan
+    - clair-scan
+    - nuclei-scan
+    taskRef:
+      name: aggregate-results-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 8: Upload to DefectDojo
+  - name: upload-defectdojo
+    runAfter:
+    - aggregate-results
+    when:
+    - input: $(params.DEFECTDOJO_UPLOAD)
+      operator: in
+      values: ["true"]
+    taskRef:
+      name: defectdojo-upload-task
+    params:
+    - name: IMAGE
+      value: $(params.IMAGE_URL):$(params.IMAGE_TAG)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  # Task 9: Check severity threshold
+  - name: check-severity
+    runAfter:
+    - aggregate-results
+    taskRef:
+      name: check-severity-task
+    params:
+    - name: THRESHOLD
+      value: $(params.SEVERITY_THRESHOLD)
+    workspaces:
+    - name: scan-results
+      workspace: shared-workspace
+  
+  finally:
+  # Clean up task
+  - name: cleanup
+    taskRef:
+      name: cleanup-task
+    workspaces:
+    - name: workspace
+      workspace: shared-workspace
+
+---
+# PipelineRun template
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: scan-pipeline-run-
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+    tekton.dev/pipeline: vulnerability-scanner-pipeline
+spec:
+  pipelineRef:
+    name: vulnerability-scanner-pipeline
+  params:
+  - name: IMAGE_URL
+    value: "image-registry.openshift-image-registry.svc:5000/myproject/myapp"
+  - name: IMAGE_TAG
+    value: "latest"
+  - name: SCANNERS
+    value:
+    - trivy
+    - grype
+    - snyk
+  - name: DEFECTDOJO_UPLOAD
+    value: "true"
+  - name: SEVERITY_THRESHOLD
+    value: "HIGH"
+  workspaces:
+  - name: shared-workspace
+    volumeClaimTemplate:
+      spec:
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+  - name: docker-credentials
+    secret:
+      secretName: docker-registry-secret
+  serviceAccountName: pipeline-scanner
+  timeout: 1h

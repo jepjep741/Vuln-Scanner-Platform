@@ -1,0 +1,302 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: defectdojo-upload-task
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+spec:
+  description: Upload scan results to DefectDojo
+  params:
+  - name: IMAGE
+    type: string
+    description: The scanned image
+  - name: DEFECTDOJO_URL
+    type: string
+    default: http://defectdojo.defectdojo.svc.cluster.local:8080
+    description: DefectDojo API URL
+  - name: PRODUCT_NAME
+    type: string
+    default: "Container Images"
+    description: DefectDojo product name
+  - name: ENGAGEMENT_NAME
+    type: string
+    default: "Continuous Scanning"
+    description: DefectDojo engagement name
+  
+  workspaces:
+  - name: scan-results
+    description: Workspace containing scan results
+  
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+  
+  steps:
+  - name: upload-to-defectdojo
+    image: registry.access.redhat.com/ubi8/python-39:latest
+    env:
+    - name: DD_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: defectdojo-api
+          key: api-key
+    script: |
+      #!/usr/bin/env python3
+      
+      import json
+      import os
+      import requests
+      from datetime import datetime
+      from pathlib import Path
+      
+      # Configuration
+      dd_url = "$(params.DEFECTDOJO_URL)"
+      api_key = os.environ.get('DD_API_KEY')
+      image_name = "$(params.IMAGE)"
+      product_name = "$(params.PRODUCT_NAME)"
+      engagement_name = "$(params.ENGAGEMENT_NAME)"
+      
+      if not api_key:
+          print("ERROR: DefectDojo API key not found")
+          exit(1)
+      
+      headers = {
+          'Authorization': f'Token {api_key}',
+          'Content-Type': 'application/json'
+      }
+      
+      results_dir = Path("$(workspaces.scan-results.path)")
+      
+      def get_or_create_product():
+          """Get or create DefectDojo product"""
+          # Check if product exists
+          response = requests.get(
+              f"{dd_url}/api/v2/products/",
+              headers=headers,
+              params={'name': product_name}
+          )
+          
+          if response.status_code == 200:
+              products = response.json().get('results', [])
+              if products:
+                  return products[0]['id']
+          
+          # Create new product
+          product_data = {
+              'name': product_name,
+              'description': 'Container image vulnerability scanning',
+              'prod_type': 1  # Assuming product type ID 1 exists
+          }
+          
+          response = requests.post(
+              f"{dd_url}/api/v2/products/",
+              headers=headers,
+              json=product_data
+          )
+          
+          if response.status_code == 201:
+              return response.json()['id']
+          else:
+              print(f"Failed to create product: {response.text}")
+              return None
+      
+      def get_or_create_engagement(product_id):
+          """Get or create DefectDojo engagement"""
+          # Check if engagement exists
+          response = requests.get(
+              f"{dd_url}/api/v2/engagements/",
+              headers=headers,
+              params={
+                  'product': product_id,
+                  'name': engagement_name
+              }
+          )
+          
+          if response.status_code == 200:
+              engagements = response.json().get('results', [])
+              if engagements:
+                  return engagements[0]['id']
+          
+          # Create new engagement
+          engagement_data = {
+              'name': engagement_name,
+              'description': f'Continuous vulnerability scanning for {image_name}',
+              'product': product_id,
+              'target_start': datetime.now().strftime('%Y-%m-%d'),
+              'target_end': datetime.now().strftime('%Y-%m-%d'),
+              'engagement_type': 'CI/CD',
+              'status': 'In Progress',
+              'deduplication_on_engagement': True
+          }
+          
+          response = requests.post(
+              f"{dd_url}/api/v2/engagements/",
+              headers=headers,
+              json=engagement_data
+          )
+          
+          if response.status_code == 201:
+              return response.json()['id']
+          else:
+              print(f"Failed to create engagement: {response.text}")
+              return None
+      
+      def upload_scan_results(engagement_id, scanner_name, results_file):
+          """Upload scan results to DefectDojo"""
+          
+          scan_type_mapping = {
+              'trivy': 'Trivy Scan',
+              'grype': 'Anchore Grype',
+              'snyk': 'Snyk Scan',
+              'clair': 'Clair Scan',
+              'nuclei': 'Nuclei Scan'
+          }
+          
+          scan_type = scan_type_mapping.get(scanner_name, 'Generic Findings Import')
+          
+          # Prepare the upload
+          with open(results_file, 'rb') as f:
+              files = {'file': (results_file.name, f, 'application/json')}
+              
+              data = {
+                  'engagement': engagement_id,
+                  'scan_type': scan_type,
+                  'minimum_severity': 'Info',
+                  'active': True,
+                  'verified': False,
+                  'close_old_findings': False,
+                  'push_to_jira': False,
+                  'scan_date': datetime.now().strftime('%Y-%m-%d'),
+                  'tags': f'container,{scanner_name},{image_name.split(":")[0]}'
+              }
+              
+              # Remove Content-Type for multipart upload
+              upload_headers = headers.copy()
+              del upload_headers['Content-Type']
+              
+              response = requests.post(
+                  f"{dd_url}/api/v2/import-scan/",
+                  headers=upload_headers,
+                  data=data,
+                  files=files
+              )
+              
+              if response.status_code in [200, 201]:
+                  test_id = response.json().get('test')
+                  print(f"Successfully uploaded {scanner_name} results. Test ID: {test_id}")
+                  return True
+              else:
+                  print(f"Failed to upload {scanner_name} results: {response.text}")
+                  return False
+      
+      # Main execution
+      print("Starting DefectDojo upload process...")
+      
+      # Get or create product
+      product_id = get_or_create_product()
+      if not product_id:
+          print("Failed to get/create product")
+          exit(1)
+      
+      print(f"Using product ID: {product_id}")
+      
+      # Get or create engagement
+      engagement_id = get_or_create_engagement(product_id)
+      if not engagement_id:
+          print("Failed to get/create engagement")
+          exit(1)
+      
+      print(f"Using engagement ID: {engagement_id}")
+      
+      # Upload results from each scanner
+      scanners = ['trivy', 'grype', 'snyk', 'clair', 'nuclei']
+      upload_count = 0
+      
+      for scanner in scanners:
+          results_file = results_dir / f"{scanner}-scan.json"
+          if results_file.exists():
+              print(f"Uploading {scanner} results...")
+              if upload_scan_results(engagement_id, scanner, results_file):
+                  upload_count += 1
+          else:
+              print(f"No results found for {scanner}")
+      
+      # Upload aggregated results
+      aggregated_file = results_dir / "aggregated-results.json"
+      if aggregated_file.exists():
+          print("Uploading aggregated results...")
+          
+          # Convert aggregated results to DefectDojo format
+          with open(aggregated_file, 'r') as f:
+              aggregated_data = json.load(f)
+          
+          # Create a generic findings format
+          findings = []
+          for vuln in aggregated_data.get('unique_vulnerabilities', []):
+              findings.append({
+                  'title': vuln.get('id', 'Unknown'),
+                  'description': vuln.get('description', ''),
+                  'severity': vuln.get('severity', 'Info'),
+                  'cve': vuln.get('id') if vuln.get('id', '').startswith('CVE') else None,
+                  'component_name': vuln.get('package'),
+                  'component_version': vuln.get('version'),
+                  'found_by': ', '.join(vuln.get('found_by', [])),
+                  'references': '\n'.join(vuln.get('references', []))
+              })
+          
+          # Save as generic findings format
+          generic_findings_file = results_dir / "generic-findings.json"
+          with open(generic_findings_file, 'w') as f:
+              json.dump({'findings': findings}, f, indent=2)
+          
+          if upload_scan_results(engagement_id, 'aggregated', generic_findings_file):
+              upload_count += 1
+      
+      print(f"\nUpload complete. Successfully uploaded {upload_count} scan results.")
+      
+      # Generate summary report
+      summary = {
+          'defectdojo_url': dd_url,
+          'product_id': product_id,
+          'engagement_id': engagement_id,
+          'image': image_name,
+          'upload_timestamp': datetime.utcnow().isoformat() + 'Z',
+          'scanners_uploaded': upload_count
+      }
+      
+      summary_file = results_dir / "defectdojo-upload-summary.json"
+      with open(summary_file, 'w') as f:
+          json.dump(summary, f, indent=2)
+      
+      print(f"Summary saved to {summary_file}")
+      
+      if upload_count == 0:
+          print("WARNING: No scan results were uploaded")
+          exit(1)
+    
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "250m"
+      limits:
+        memory: "512Mi"
+        cpu: "500m"
+  
+  - name: verify-upload
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Verifying DefectDojo upload..."
+      
+      if [ -f "$(workspaces.scan-results.path)/defectdojo-upload-summary.json" ]; then
+        cat $(workspaces.scan-results.path)/defectdojo-upload-summary.json
+        echo ""
+        echo "Upload verification complete"
+      else
+        echo "ERROR: Upload summary not found"
+        exit 1
+      fi

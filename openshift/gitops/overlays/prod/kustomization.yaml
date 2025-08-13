@@ -1,0 +1,65 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: vuln-prod
+
+namePrefix: ""
+nameSuffix: ""
+
+bases:
+- ../../
+
+replicas:
+- name: scan-orchestrator
+  count: 3
+
+- name: redis
+  count: 1
+
+- name: postgresql
+  count: 1
+
+patchesStrategicMerge:
+- deployment-prod.yaml
+- routes-prod.yaml
+- monitoring-prod.yaml
+- high-availability.yaml
+
+configMapGenerator:
+- name: environment-config
+  behavior: merge
+  literals:
+  - ENV=production
+  - LOG_LEVEL=warn
+  - SCAN_TIMEOUT=900
+  - ENABLE_PROFILING=false
+  - METRICS_ENABLED=true
+  - CACHE_TTL=7200
+  - RATE_LIMIT=100
+  - MAX_CONCURRENT_SCANS=10
+
+images:
+- name: scan-orchestrator
+  newTag: v1.2.3
+
+- name: trivy-scanner
+  newTag: v1.2.3
+
+- name: grype-scanner
+  newTag: v1.2.3
+
+- name: snyk-broker
+  newTag: stable
+
+- name: redis
+  newTag: 7.0.11-alpine
+
+- name: postgresql
+  newTag: 14.8
+
+resources:
+- resources-limits-prod.yaml
+- network-policy-prod.yaml
+- service-monitor-prod.yaml
+- pod-disruption-budget.yaml
+- horizontal-pod-autoscaler.yaml

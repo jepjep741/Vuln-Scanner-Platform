@@ -1,0 +1,355 @@
+apiVersion: v1
+kind: List
+items:
+# EventListener for webhook triggers
+- apiVersion: triggers.tekton.dev/v1beta1
+  kind: EventListener
+  metadata:
+    name: scanner-webhook-listener
+    namespace: vuln-scanning
+    labels:
+      app: vulnerability-scanner
+  spec:
+    serviceAccountName: pipeline-scanner
+    triggers:
+    # Trigger for OpenShift ImageStream changes
+    - name: imagestream-trigger
+      interceptors:
+      - ref:
+          name: cel
+        params:
+        - name: filter
+          value: >
+            body.kind == 'ImageStream' &&
+            body.apiVersion == 'image.openshift.io/v1'
+        - name: overlays
+          value:
+          - key: image_url
+            expression: "body.status.dockerImageRepository"
+          - key: image_tag
+            expression: "body.status.tags[0].tag"
+      bindings:
+      - ref: imagestream-binding
+      template:
+        ref: scanner-pipeline-template
+    
+    # Trigger for generic webhook
+    - name: generic-webhook-trigger
+      interceptors:
+      - ref:
+          name: cel
+        params:
+        - name: filter
+          value: "has(body.image)"
+        - name: overlays
+          value:
+          - key: truncated_sha
+            expression: "body.sha.truncate(7)"
+      bindings:
+      - ref: generic-webhook-binding
+      template:
+        ref: scanner-pipeline-template
+    
+    # Trigger for GitLab webhooks
+    - name: gitlab-push-trigger
+      interceptors:
+      - ref:
+          name: gitlab
+        params:
+        - name: secretRef
+          value:
+            secretName: gitlab-webhook-secret
+            secretKey: token
+        - name: eventTypes
+          value:
+          - Push Hook
+          - Tag Push Hook
+      bindings:
+      - ref: gitlab-binding
+      template:
+        ref: scanner-pipeline-template
+    
+    # Trigger for GitHub webhooks
+    - name: github-push-trigger
+      interceptors:
+      - ref:
+          name: github
+        params:
+        - name: secretRef
+          value:
+            secretName: github-webhook-secret
+            secretKey: token
+        - name: eventTypes
+          value:
+          - push
+          - release
+      bindings:
+      - ref: github-binding
+      template:
+        ref: scanner-pipeline-template
+    
+    resources:
+      kubernetesResource:
+        serviceType: ClusterIP
+        spec:
+          selector:
+            app.kubernetes.io/managed-by: EventListener
+            app.kubernetes.io/part-of: Triggers
+            eventlistener: scanner-webhook-listener
+
+# TriggerBinding for ImageStream events
+- apiVersion: triggers.tekton.dev/v1beta1
+  kind: TriggerBinding
+  metadata:
+    name: imagestream-binding
+    namespace: vuln-scanning
+  spec:
+    params:
+    - name: image-url
+      value: $(extensions.image_url)
+    - name: image-tag
+      value: $(extensions.image_tag)
+    - name: scanners
+      value:
+      - trivy
+      - grype
+      - snyk
+
+# TriggerBinding for generic webhooks
+- apiVersion: triggers.tekton.dev/v1beta1
+  kind: TriggerBinding
+  metadata:
+    name: generic-webhook-binding
+    namespace: vuln-scanning
+  spec:
+    params:
+    - name: image-url
+      value: $(body.image)
+    - name: image-tag
+      value: $(body.tag)
+    - name: scanners
+      value: $(body.scanners)
+
+# TriggerBinding for GitLab
+- apiVersion: triggers.tekton.dev/v1beta1
+  kind: TriggerBinding
+  metadata:
+    name: gitlab-binding
+    namespace: vuln-scanning
+  spec:
+    params:
+    - name: image-url
+      value: $(body.project.path_with_namespace)
+    - name: image-tag
+      value: $(body.ref)
+    - name: git-revision
+      value: $(body.checkout_sha)
+
+# TriggerBinding for GitHub
+- apiVersion: triggers.tekton.dev/v1beta1
+  kind: TriggerBinding
+  metadata:
+    name: github-binding
+    namespace: vuln-scanning
+  spec:
+    params:
+    - name: image-url
+      value: $(body.repository.full_name)
+    - name: image-tag
+      value: $(body.ref)
+    - name: git-revision
+      value: $(body.after)
+
+# TriggerTemplate
+- apiVersion: triggers.tekton.dev/v1beta1
+  kind: TriggerTemplate
+  metadata:
+    name: scanner-pipeline-template
+    namespace: vuln-scanning
+  spec:
+    params:
+    - name: image-url
+      description: The container image URL
+    - name: image-tag
+      description: The container image tag
+      default: latest
+    - name: scanners
+      description: List of scanners to use
+      default:
+      - trivy
+      - grype
+    resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: triggered-scan-
+        namespace: vuln-scanning
+        labels:
+          app: vulnerability-scanner
+          triggered-by: webhook
+      spec:
+        pipelineRef:
+          name: vulnerability-scanner-pipeline
+        params:
+        - name: IMAGE_URL
+          value: $(tt.params.image-url)
+        - name: IMAGE_TAG
+          value: $(tt.params.image-tag)
+        - name: SCANNERS
+          value: $(tt.params.scanners)
+        - name: DEFECTDOJO_UPLOAD
+          value: "true"
+        - name: SEVERITY_THRESHOLD
+          value: "HIGH"
+        workspaces:
+        - name: shared-workspace
+          volumeClaimTemplate:
+            spec:
+              accessModes:
+              - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 10Gi
+        serviceAccountName: pipeline-scanner
+        timeout: 1h
+
+# Route for EventListener
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: scanner-webhook
+    namespace: vuln-scanning
+    labels:
+      app: vulnerability-scanner
+      eventlistener: scanner-webhook-listener
+  spec:
+    port:
+      targetPort: http-listener
+    to:
+      kind: Service
+      name: el-scanner-webhook-listener
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+
+# ServiceAccount for pipelines
+- apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: pipeline-scanner
+    namespace: vuln-scanning
+    labels:
+      app: vulnerability-scanner
+
+# RoleBinding for pipeline service account
+- apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: pipeline-scanner-binding
+    namespace: vuln-scanning
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: edit
+  subjects:
+  - kind: ServiceAccount
+    name: pipeline-scanner
+    namespace: vuln-scanning
+
+# Secrets for webhook tokens
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: gitlab-webhook-secret
+    namespace: vuln-scanning
+  type: Opaque
+  stringData:
+    token: "CHANGE_ME_GITLAB_TOKEN"
+
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: github-webhook-secret
+    namespace: vuln-scanning
+  type: Opaque
+  stringData:
+    token: "CHANGE_ME_GITHUB_TOKEN"
+
+# CronJob for scheduled scanning
+- apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: scheduled-scanner
+    namespace: vuln-scanning
+    labels:
+      app: vulnerability-scanner
+  spec:
+    schedule: "0 2 * * *"  # Daily at 2 AM
+    jobTemplate:
+      spec:
+        template:
+          metadata:
+            labels:
+              app: vulnerability-scanner
+              job-type: scheduled-scan
+          spec:
+            serviceAccountName: pipeline-scanner
+            containers:
+            - name: trigger-scan
+              image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+              command:
+              - /bin/sh
+              - -c
+              - |
+                # Get all images from the internal registry
+                oc get imagestreams -A -o json | \
+                jq -r '.items[] | select(.status.dockerImageRepository != null) | 
+                  .status.dockerImageRepository + ":" + (.status.tags[0].tag // "latest")' | \
+                while read IMAGE; do
+                  echo "Triggering scan for: $IMAGE"
+                  
+                  # Create PipelineRun
+                  cat <<EOF | oc create -f -
+                apiVersion: tekton.dev/v1
+                kind: PipelineRun
+                metadata:
+                  generateName: scheduled-scan-
+                  namespace: vuln-scanning
+                  labels:
+                    app: vulnerability-scanner
+                    triggered-by: cronjob
+                spec:
+                  pipelineRef:
+                    name: vulnerability-scanner-pipeline
+                  params:
+                  - name: IMAGE_URL
+                    value: "${IMAGE%:*}"
+                  - name: IMAGE_TAG
+                    value: "${IMAGE##*:}"
+                  - name: SCANNERS
+                    value:
+                    - trivy
+                    - grype
+                    - snyk
+                    - clair
+                    - nuclei
+                  - name: DEFECTDOJO_UPLOAD
+                    value: "true"
+                  - name: SEVERITY_THRESHOLD
+                    value: "MEDIUM"
+                  workspaces:
+                  - name: shared-workspace
+                    volumeClaimTemplate:
+                      spec:
+                        accessModes:
+                        - ReadWriteOnce
+                        resources:
+                          requests:
+                            storage: 10Gi
+                  serviceAccountName: pipeline-scanner
+                  timeout: 1h
+                EOF
+                  
+                  sleep 5  # Rate limiting
+                done
+            restartPolicy: OnFailure

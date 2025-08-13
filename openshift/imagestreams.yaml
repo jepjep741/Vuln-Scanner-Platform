@@ -1,0 +1,283 @@
+apiVersion: v1
+kind: List
+items:
+# ImageStream for Scan Orchestrator
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-scanning
+    labels:
+      app: scan-orchestrator
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: image-registry.openshift-image-registry.svc:5000/vuln-scanning/scan-orchestrator:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Local
+
+# ImageStream for Result Uploader
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: result-uploader
+    namespace: vuln-scanning
+    labels:
+      app: result-uploader
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: image-registry.openshift-image-registry.svc:5000/vuln-scanning/result-uploader:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Local
+
+# ImageStream for Trivy
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: trivy-scanner
+    namespace: vuln-scanning
+    labels:
+      app: trivy
+      scanner: "true"
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: aquasec/trivy:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+    - name: custom
+      from:
+        kind: DockerImage
+        name: image-registry.openshift-image-registry.svc:5000/vuln-scanning/trivy-scanner:latest
+      importPolicy:
+        scheduled: false
+      referencePolicy:
+        type: Local
+
+# ImageStream for Grype
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: grype-scanner
+    namespace: vuln-scanning
+    labels:
+      app: grype
+      scanner: "true"
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: anchore/grype:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+    - name: custom
+      from:
+        kind: DockerImage
+        name: image-registry.openshift-image-registry.svc:5000/vuln-scanning/grype-scanner:latest
+      importPolicy:
+        scheduled: false
+      referencePolicy:
+        type: Local
+
+# ImageStream for Snyk Broker
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: snyk-broker
+    namespace: vuln-scanning
+    labels:
+      app: snyk-broker
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: snyk/broker:container-registry-agent
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+
+# ImageStream for Snyk Container Registry Agent
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: snyk-cr-agent
+    namespace: vuln-scanning
+    labels:
+      app: snyk-cr-agent
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: snyk/container-registry-agent:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+
+# ImageStream for Clair
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: clair
+    namespace: vuln-scanning
+    labels:
+      app: clair
+      scanner: "true"
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: quay.io/coreos/clair:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+
+# ImageStream for Nuclei
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: nuclei-scanner
+    namespace: vuln-scanning
+    labels:
+      app: nuclei
+      scanner: "true"
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: projectdiscovery/nuclei:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+    - name: custom
+      from:
+        kind: DockerImage
+        name: image-registry.openshift-image-registry.svc:5000/vuln-scanning/nuclei-scanner:latest
+      importPolicy:
+        scheduled: false
+      referencePolicy:
+        type: Local
+
+# ImageStream for Redis
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: redis
+    namespace: vuln-scanning
+    labels:
+      app: redis
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: "7"
+      from:
+        kind: DockerImage
+        name: redis:7-alpine
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+
+# ImageStream for PostgreSQL (using OpenShift's image)
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: postgresql
+    namespace: vuln-scanning
+    labels:
+      app: postgresql
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: "14"
+      from:
+        kind: ImageStreamTag
+        namespace: openshift
+        name: postgresql:14-el8
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Local
+
+# ImageStream for DefectDojo
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: defectdojo
+    namespace: defectdojo
+    labels:
+      app: defectdojo
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: defectdojo/defectdojo-django:latest
+      importPolicy:
+        scheduled: true
+      referencePolicy:
+        type: Source
+
+# ImageStream for Scanner Tools
+- apiVersion: image.openshift.io/v1
+  kind: ImageStream
+  metadata:
+    name: scanner-tools
+    namespace: vuln-scanning
+    labels:
+      app: scanner-tools
+  spec:
+    lookupPolicy:
+      local: true
+    tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: image-registry.openshift-image-registry.svc:5000/vuln-scanning/scanner-tools:latest
+      importPolicy:
+        scheduled: false
+      referencePolicy:
+        type: Local

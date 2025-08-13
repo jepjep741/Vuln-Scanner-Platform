@@ -1,0 +1,218 @@
+apiVersion: v1
+kind: List
+items:
+# BuildConfig for Scan Orchestrator
+- apiVersion: build.openshift.io/v1
+  kind: BuildConfig
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-scanning
+    labels:
+      app: scan-orchestrator
+      build: scan-orchestrator
+  spec:
+    output:
+      to:
+        kind: ImageStreamTag
+        name: scan-orchestrator:latest
+    source:
+      type: Git
+      git:
+        uri: https://github.com/your-org/vuln-scanner-platform.git
+        ref: main
+      contextDir: /
+    strategy:
+      type: Docker
+      dockerStrategy:
+        dockerfilePath: docker/orchestrator/Dockerfile
+        env:
+        - name: VERSION
+          value: "1.0.0"
+        - name: BUILD_DATE
+          value: "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+    triggers:
+    - type: ConfigChange
+    - type: ImageChange
+    successfulBuildsHistoryLimit: 5
+    failedBuildsHistoryLimit: 5
+
+# BuildConfig for Result Uploader
+- apiVersion: build.openshift.io/v1
+  kind: BuildConfig
+  metadata:
+    name: result-uploader
+    namespace: vuln-scanning
+    labels:
+      app: result-uploader
+  spec:
+    output:
+      to:
+        kind: ImageStreamTag
+        name: result-uploader:latest
+    source:
+      type: Git
+      git:
+        uri: https://github.com/your-org/vuln-scanner-platform.git
+        ref: main
+      contextDir: /
+    strategy:
+      type: Source
+      sourceStrategy:
+        from:
+          kind: ImageStreamTag
+          name: python:3.9
+          namespace: openshift
+        env:
+        - name: PIP_INDEX_URL
+          value: https://pypi.org/simple
+    triggers:
+    - type: ConfigChange
+    - type: ImageChange
+
+# BuildConfig for Custom Trivy Scanner
+- apiVersion: build.openshift.io/v1
+  kind: BuildConfig
+  metadata:
+    name: trivy-scanner
+    namespace: vuln-scanning
+    labels:
+      app: trivy-scanner
+  spec:
+    output:
+      to:
+        kind: ImageStreamTag
+        name: trivy-scanner:latest
+    source:
+      type: Docker
+      dockerfile: |
+        FROM aquasec/trivy:latest
+        USER 0
+        RUN apk add --no-cache curl jq bash
+        RUN mkdir -p /tmp/trivy-cache /output && \
+            chmod -R 777 /tmp/trivy-cache /output
+        COPY configs/trivy-config.yaml /etc/trivy/config.yaml
+        RUN trivy image --download-db-only || true
+        USER 1001
+        ENV TRIVY_CACHE_DIR=/tmp/trivy-cache
+        ENV TRIVY_QUIET=true
+        ENV TRIVY_NO_PROGRESS=true
+        ENTRYPOINT ["trivy"]
+    strategy:
+      type: Docker
+      dockerStrategy:
+        from:
+          kind: DockerImage
+          name: aquasec/trivy:latest
+    triggers:
+    - type: ConfigChange
+    successfulBuildsHistoryLimit: 3
+    failedBuildsHistoryLimit: 3
+
+# BuildConfig for Custom Grype Scanner
+- apiVersion: build.openshift.io/v1
+  kind: BuildConfig
+  metadata:
+    name: grype-scanner
+    namespace: vuln-scanning
+    labels:
+      app: grype-scanner
+  spec:
+    output:
+      to:
+        kind: ImageStreamTag
+        name: grype-scanner:latest
+    source:
+      type: Docker
+      dockerfile: |
+        FROM anchore/grype:latest
+        USER 0
+        RUN apk add --no-cache curl jq bash
+        RUN mkdir -p /tmp/grype/db /output && \
+            chmod -R 777 /tmp/grype /output
+        COPY configs/grype-config.yaml /etc/grype/config.yaml
+        RUN grype db update || true
+        USER 1001
+        ENV GRYPE_DB_CACHE_DIR=/tmp/grype/db
+        ENV GRYPE_DB_AUTO_UPDATE=false
+        ENTRYPOINT ["grype"]
+    strategy:
+      type: Docker
+      dockerStrategy:
+        from:
+          kind: DockerImage
+          name: anchore/grype:latest
+    triggers:
+    - type: ConfigChange
+
+# BuildConfig for Nuclei Scanner
+- apiVersion: build.openshift.io/v1
+  kind: BuildConfig
+  metadata:
+    name: nuclei-scanner
+    namespace: vuln-scanning
+    labels:
+      app: nuclei-scanner
+  spec:
+    output:
+      to:
+        kind: ImageStreamTag
+        name: nuclei-scanner:latest
+    source:
+      type: Docker
+      dockerfile: |
+        FROM projectdiscovery/nuclei:latest
+        USER 0
+        RUN apk add --no-cache curl jq bash
+        RUN mkdir -p /nuclei-templates /output && \
+            chmod -R 777 /nuclei-templates /output
+        RUN nuclei -update-templates || true
+        USER 1001
+        ENV HOME=/tmp
+        ENTRYPOINT ["nuclei"]
+    strategy:
+      type: Docker
+      dockerStrategy:
+        from:
+          kind: DockerImage
+          name: projectdiscovery/nuclei:latest
+    triggers:
+    - type: ConfigChange
+
+# S2I BuildConfig for Python-based tools
+- apiVersion: build.openshift.io/v1
+  kind: BuildConfig
+  metadata:
+    name: scanner-tools
+    namespace: vuln-scanning
+    labels:
+      app: scanner-tools
+  spec:
+    output:
+      to:
+        kind: ImageStreamTag
+        name: scanner-tools:latest
+    source:
+      type: Git
+      git:
+        uri: https://github.com/your-org/vuln-scanner-platform.git
+        ref: main
+      contextDir: src/tools
+    strategy:
+      type: Source
+      sourceStrategy:
+        from:
+          kind: ImageStreamTag
+          name: python:3.9-ubi8
+          namespace: openshift
+        scripts: |
+          #!/bin/bash
+          pip install --upgrade pip
+          pip install requests pyyaml jinja2 kubernetes
+    triggers:
+    - type: ConfigChange
+    - type: ImageChange
+      imageChange:
+        from:
+          kind: ImageStreamTag
+          name: python:3.9-ubi8
+          namespace: openshift

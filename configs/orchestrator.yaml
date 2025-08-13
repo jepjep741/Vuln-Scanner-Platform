@@ -1,0 +1,125 @@
+server:
+  host: 0.0.0.0
+  port: 8080
+  metrics_port: 9090
+  read_timeout: 30s
+  write_timeout: 30s
+  shutdown_timeout: 10s
+
+database:
+  type: postgresql
+  host: ${POSTGRES_HOST}
+  port: ${POSTGRES_PORT}
+  database: ${POSTGRES_DB}
+  user: ${POSTGRES_USER}
+  password: ${POSTGRES_PASSWORD}
+  max_connections: 25
+  max_idle_connections: 5
+  connection_max_lifetime: 30m
+
+cache:
+  type: redis
+  host: ${REDIS_HOST}
+  port: ${REDIS_PORT}
+  password: ${REDIS_PASSWORD}
+  db: 0
+  pool_size: 10
+  ttl: 3600
+
+queue:
+  type: redis
+  max_workers: 10
+  max_retries: 3
+  retry_delay: 30s
+  job_timeout: 3600s
+  priority_queues:
+    - critical
+    - high
+    - medium
+    - low
+
+scanners:
+  trivy:
+    enabled: true
+    image: aquasec/trivy:latest
+    timeout: 600s
+    offline_mode: ${TRIVY_OFFLINE}
+    severity_levels:
+      - CRITICAL
+      - HIGH
+      - MEDIUM
+      - LOW
+    
+  grype:
+    enabled: true
+    image: anchore/grype:latest
+    timeout: 600s
+    db_auto_update: false
+    
+  snyk:
+    enabled: ${ENABLE_SNYK}
+    broker_url: http://snyk-broker:8000
+    timeout: 900s
+    
+  clair:
+    enabled: true
+    url: http://clair:6060
+    timeout: 600s
+    
+  nuclei:
+    enabled: true
+    image: projectdiscovery/nuclei:latest
+    timeout: 1200s
+    templates_path: /nuclei-templates
+
+deduplication:
+  enabled: true
+  strategy: smart
+  confidence_threshold: 0.8
+  group_by:
+    - vulnerability_id
+    - package_name
+    - severity
+
+defectdojo:
+  url: ${DEFECTDOJO_URL}
+  api_key: ${DEFECTDOJO_API_KEY}
+  verify_ssl: false
+  product_name: "Container Images"
+  engagement_name: "Continuous Scanning"
+  test_type: "Container Scan"
+  auto_create_context: true
+  push_to_jira: false
+  close_old_findings: true
+  
+reporting:
+  formats:
+    - json
+    - sarif
+    - html
+  include_remediation: true
+  severity_threshold: ${SEVERITY_THRESHOLD}
+  
+notifications:
+  slack:
+    enabled: false
+    webhook_url: ${SLACK_WEBHOOK_URL}
+    channel: "#security-alerts"
+    
+  email:
+    enabled: false
+    smtp_host: ${SMTP_HOST}
+    smtp_port: ${SMTP_PORT}
+    from: security@example.com
+    to:
+      - security-team@example.com
+      
+logging:
+  level: ${LOG_LEVEL}
+  format: json
+  output: stdout
+  
+metrics:
+  enabled: true
+  namespace: vulnerability_scanner
+  subsystem: orchestrator

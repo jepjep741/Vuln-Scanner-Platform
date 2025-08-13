@@ -1,0 +1,214 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: trivy-scan-task
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+    scanner: trivy
+spec:
+  description: Scan container image with Trivy
+  params:
+  - name: IMAGE
+    type: string
+    description: The image to scan
+  - name: FORMAT
+    type: string
+    default: json
+    description: Output format (json, table, sarif)
+  - name: SEVERITY
+    type: string
+    default: "CRITICAL,HIGH,MEDIUM,LOW"
+    description: Severities to include
+  - name: EXIT_CODE
+    type: string
+    default: "0"
+    description: Exit code when vulnerabilities found
+  
+  workspaces:
+  - name: scan-results
+    description: Workspace to store scan results
+  
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+  
+  steps:
+  - name: trivy-scan
+    image: aquasec/trivy:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Starting Trivy scan for image: $(params.IMAGE)"
+      
+      # Update Trivy database
+      trivy image --download-db-only
+      
+      # Run the scan
+      trivy image \
+        --format $(params.FORMAT) \
+        --severity $(params.SEVERITY) \
+        --exit-code $(params.EXIT_CODE) \
+        --no-progress \
+        --output $(workspaces.scan-results.path)/trivy-scan.json \
+        $(params.IMAGE)
+      
+      # Also generate a human-readable report
+      trivy image \
+        --format table \
+        --severity $(params.SEVERITY) \
+        --no-progress \
+        --output $(workspaces.scan-results.path)/trivy-report.txt \
+        $(params.IMAGE)
+      
+      echo "Trivy scan completed"
+      
+      # Display summary
+      echo "=== Vulnerability Summary ==="
+      trivy image --format json $(params.IMAGE) | \
+        jq -r '.Results[] | select(.Vulnerabilities != null) | 
+        .Vulnerabilities | group_by(.Severity) | 
+        map({severity: .[0].Severity, count: length}) | .[]' || true
+    
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
+    
+    volumeMounts:
+    - name: trivy-cache
+      mountPath: /tmp/trivy-cache
+  
+  - name: parse-results
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Parsing Trivy results..."
+      
+      # Check if results file exists
+      if [ -f "$(workspaces.scan-results.path)/trivy-scan.json" ]; then
+        echo "Results file found"
+        
+        # Create summary file
+        cat > $(workspaces.scan-results.path)/trivy-summary.json <<EOF
+      {
+        "scanner": "trivy",
+        "image": "$(params.IMAGE)",
+        "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+        "results_file": "trivy-scan.json"
+      }
+      EOF
+        
+        echo "Summary created"
+      else
+        echo "No results file found"
+        exit 1
+      fi
+  
+  volumes:
+  - name: trivy-cache
+    emptyDir: {}
+
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: grype-scan-task
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+    scanner: grype
+spec:
+  description: Scan container image with Grype
+  params:
+  - name: IMAGE
+    type: string
+    description: The image to scan
+  - name: FORMAT
+    type: string
+    default: json
+    description: Output format
+  - name: FAIL_ON_SEVERITY
+    type: string
+    default: ""
+    description: Fail on severity threshold
+  
+  workspaces:
+  - name: scan-results
+    description: Workspace to store scan results
+  
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+  
+  steps:
+  - name: grype-scan
+    image: anchore/grype:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Starting Grype scan for image: $(params.IMAGE)"
+      
+      # Update Grype database
+      grype db update
+      
+      # Run the scan
+      grype $(params.IMAGE) \
+        --output $(params.FORMAT) \
+        --file $(workspaces.scan-results.path)/grype-scan.json \
+        $([ -n "$(params.FAIL_ON_SEVERITY)" ] && echo "--fail-on $(params.FAIL_ON_SEVERITY)" || echo "")
+      
+      # Generate table format for review
+      grype $(params.IMAGE) \
+        --output table \
+        --file $(workspaces.scan-results.path)/grype-report.txt
+      
+      echo "Grype scan completed"
+    
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
+    
+    volumeMounts:
+    - name: grype-cache
+      mountPath: /tmp/grype-cache
+  
+  - name: parse-results
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Parsing Grype results..."
+      
+      if [ -f "$(workspaces.scan-results.path)/grype-scan.json" ]; then
+        cat > $(workspaces.scan-results.path)/grype-summary.json <<EOF
+      {
+        "scanner": "grype",
+        "image": "$(params.IMAGE)",
+        "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+        "results_file": "grype-scan.json"
+      }
+      EOF
+        echo "Summary created"
+      else
+        echo "No results file found"
+        exit 1
+      fi
+  
+  volumes:
+  - name: grype-cache
+    emptyDir: {}

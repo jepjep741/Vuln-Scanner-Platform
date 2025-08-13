@@ -1,0 +1,48 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: vuln-dev
+
+namePrefix: dev-
+nameSuffix: ""
+
+bases:
+- ../../
+
+replicas:
+- name: scan-orchestrator
+  count: 1
+
+- name: redis
+  count: 1
+
+- name: postgresql
+  count: 1
+
+patchesStrategicMerge:
+- deployment-dev.yaml
+- routes-dev.yaml
+
+configMapGenerator:
+- name: environment-config
+  behavior: merge
+  literals:
+  - ENV=development
+  - LOG_LEVEL=debug
+  - SCAN_TIMEOUT=300
+  - ENABLE_PROFILING=true
+  - METRICS_ENABLED=true
+
+images:
+- name: scan-orchestrator
+  newTag: dev-latest
+
+- name: trivy-scanner
+  newTag: dev-latest
+
+- name: grype-scanner
+  newTag: dev-latest
+
+resources:
+- resources-limits-dev.yaml
+- network-policy-dev.yaml

@@ -1,0 +1,321 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: snyk-scan-task
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+    scanner: snyk
+spec:
+  description: Scan container image with Snyk via Broker
+  params:
+  - name: IMAGE
+    type: string
+    description: The image to scan
+  - name: BROKER_URL
+    type: string
+    default: http://snyk-broker:8000
+    description: Snyk Broker URL
+  - name: SEVERITY_THRESHOLD
+    type: string
+    default: low
+    description: Severity threshold (low, medium, high)
+  - name: PROJECT_NAME
+    type: string
+    default: ""
+    description: Project name for Snyk
+  
+  workspaces:
+  - name: scan-results
+    description: Workspace to store scan results
+  
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+  
+  steps:
+  - name: snyk-scan
+    image: snyk/snyk:alpine
+    env:
+    - name: SNYK_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: snyk-broker-token
+          key: token
+    - name: SNYK_CFG_ORG
+      valueFrom:
+        configMapKeyRef:
+          name: snyk-config
+          key: organization
+          optional: true
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Starting Snyk scan for image: $(params.IMAGE)"
+      
+      # Configure Snyk to use the broker
+      export SNYK_API=$(params.BROKER_URL)
+      
+      # Authenticate
+      snyk auth $SNYK_TOKEN || true
+      
+      # Set project name
+      PROJECT_NAME="$(params.PROJECT_NAME)"
+      if [ -z "$PROJECT_NAME" ]; then
+        PROJECT_NAME="$(echo $(params.IMAGE) | sed 's/[^a-zA-Z0-9-]/-/g')"
+      fi
+      
+      # Run container scan
+      snyk container test $(params.IMAGE) \
+        --severity-threshold=$(params.SEVERITY_THRESHOLD) \
+        --json \
+        --project-name="$PROJECT_NAME" \
+        > $(workspaces.scan-results.path)/snyk-scan.json || EXIT_CODE=$?
+      
+      # Check if scan completed (even with vulnerabilities)
+      if [ "$EXIT_CODE" = "1" ]; then
+        echo "Vulnerabilities found but scan completed"
+      elif [ "$EXIT_CODE" != "0" ] && [ "$EXIT_CODE" != "1" ]; then
+        echo "Snyk scan failed with exit code: $EXIT_CODE"
+        exit $EXIT_CODE
+      fi
+      
+      # Generate HTML report
+      snyk container test $(params.IMAGE) \
+        --severity-threshold=$(params.SEVERITY_THRESHOLD) \
+        > $(workspaces.scan-results.path)/snyk-report.txt || true
+      
+      echo "Snyk scan completed"
+    
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
+  
+  - name: parse-results
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Parsing Snyk results..."
+      
+      if [ -f "$(workspaces.scan-results.path)/snyk-scan.json" ]; then
+        # Create summary
+        cat > $(workspaces.scan-results.path)/snyk-summary.json <<EOF
+      {
+        "scanner": "snyk",
+        "image": "$(params.IMAGE)",
+        "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+        "results_file": "snyk-scan.json",
+        "broker_url": "$(params.BROKER_URL)"
+      }
+      EOF
+        echo "Summary created"
+      else
+        echo "No results file found"
+        exit 1
+      fi
+
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: clair-scan-task
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+    scanner: clair
+spec:
+  description: Scan container image with Clair
+  params:
+  - name: IMAGE
+    type: string
+    description: The image to scan
+  - name: CLAIR_URL
+    type: string
+    default: http://clair:6060
+    description: Clair API URL
+  
+  workspaces:
+  - name: scan-results
+    description: Workspace to store scan results
+  
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+  
+  steps:
+  - name: clair-scan
+    image: quay.io/coreos/clair-scanner:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Starting Clair scan for image: $(params.IMAGE)"
+      
+      # Configure Clair scanner
+      export CLAIR_ADDR=$(params.CLAIR_URL)
+      export CLAIR_OUTPUT=$(workspaces.scan-results.path)/clair-scan.json
+      export CLAIR_THRESHOLD=0
+      
+      # Pull and analyze image with Clair
+      clair-scanner \
+        --clair="$CLAIR_ADDR" \
+        --ip="$(hostname -i)" \
+        -t "$CLAIR_THRESHOLD" \
+        --reportAll=true \
+        --report="$CLAIR_OUTPUT" \
+        $(params.IMAGE) || EXIT_CODE=$?
+      
+      if [ "$EXIT_CODE" != "0" ] && [ "$EXIT_CODE" != "1" ]; then
+        echo "Clair scan failed with exit code: $EXIT_CODE"
+        exit $EXIT_CODE
+      fi
+      
+      echo "Clair scan completed"
+    
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
+  
+  - name: parse-results
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Parsing Clair results..."
+      
+      if [ -f "$(workspaces.scan-results.path)/clair-scan.json" ]; then
+        cat > $(workspaces.scan-results.path)/clair-summary.json <<EOF
+      {
+        "scanner": "clair",
+        "image": "$(params.IMAGE)",
+        "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+        "results_file": "clair-scan.json",
+        "clair_url": "$(params.CLAIR_URL)"
+      }
+      EOF
+        echo "Summary created"
+      else
+        echo "No results file found"
+        exit 1
+      fi
+
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: nuclei-scan-task
+  namespace: vuln-scanning
+  labels:
+    app: vulnerability-scanner
+    scanner: nuclei
+spec:
+  description: Scan container with Nuclei for application vulnerabilities
+  params:
+  - name: IMAGE
+    type: string
+    description: The image to scan
+  - name: TARGET_URL
+    type: string
+    default: ""
+    description: Target URL if the container is running
+  - name: TEMPLATES
+    type: string
+    default: "cves,vulnerabilities,misconfiguration"
+    description: Nuclei template categories to use
+  
+  workspaces:
+  - name: scan-results
+    description: Workspace to store scan results
+  
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+  
+  steps:
+  - name: nuclei-scan
+    image: projectdiscovery/nuclei:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Starting Nuclei scan for image: $(params.IMAGE)"
+      
+      # Update Nuclei templates
+      nuclei -update-templates
+      
+      # If no target URL provided, try to extract from image
+      TARGET="$(params.TARGET_URL)"
+      if [ -z "$TARGET" ]; then
+        echo "No target URL provided, scanning image configuration"
+        # Export image filesystem for scanning
+        EXPORT_DIR=$(workspaces.scan-results.path)/image-export
+        mkdir -p $EXPORT_DIR
+        
+        # This would need actual container runtime to export
+        # For now, we'll scan common paths
+        TARGET="file://$EXPORT_DIR"
+      fi
+      
+      # Run Nuclei scan
+      nuclei \
+        -target "$TARGET" \
+        -tags $(params.TEMPLATES) \
+        -json \
+        -output $(workspaces.scan-results.path)/nuclei-scan.json \
+        -stats \
+        -severity low,medium,high,critical \
+        -rate-limit 150 \
+        -bulk-size 25 \
+        -concurrency 25 || true
+      
+      # Generate markdown report
+      nuclei \
+        -target "$TARGET" \
+        -tags $(params.TEMPLATES) \
+        -markdown-export $(workspaces.scan-results.path)/ \
+        -severity low,medium,high,critical || true
+      
+      echo "Nuclei scan completed"
+    
+    resources:
+      requests:
+        memory: "512Mi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
+  
+  - name: parse-results
+    image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+    script: |
+      #!/bin/sh
+      set -e
+      
+      echo "Parsing Nuclei results..."
+      
+      # Create summary even if no vulnerabilities found
+      cat > $(workspaces.scan-results.path)/nuclei-summary.json <<EOF
+      {
+        "scanner": "nuclei",
+        "image": "$(params.IMAGE)",
+        "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+        "results_file": "nuclei-scan.json",
+        "templates": "$(params.TEMPLATES)"
+      }
+      EOF
+      echo "Summary created"

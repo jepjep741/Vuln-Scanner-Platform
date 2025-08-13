@@ -1,0 +1,204 @@
+apiVersion: v1
+kind: List
+items:
+# Route for Scan Orchestrator API
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-scanning
+    labels:
+      app: scan-orchestrator
+    annotations:
+      haproxy.router.openshift.io/timeout: 300s
+      router.openshift.io/cookie_name: scan-orchestrator-session
+  spec:
+    host: scanner-api.apps.${CLUSTER_DOMAIN}
+    path: /
+    to:
+      kind: Service
+      name: scan-orchestrator-service
+      weight: 100
+    port:
+      targetPort: http
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+    wildcardPolicy: None
+
+# Route for Scan Orchestrator Metrics
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: scan-orchestrator-metrics
+    namespace: vuln-scanning
+    labels:
+      app: scan-orchestrator
+      monitoring: "true"
+  spec:
+    host: scanner-metrics.apps.${CLUSTER_DOMAIN}
+    path: /metrics
+    to:
+      kind: Service
+      name: scan-orchestrator-service
+      weight: 100
+    port:
+      targetPort: metrics
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+    wildcardPolicy: None
+
+# Route for DefectDojo
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: defectdojo
+    namespace: defectdojo
+    labels:
+      app: defectdojo
+    annotations:
+      haproxy.router.openshift.io/timeout: 600s
+      haproxy.router.openshift.io/rewrite-target: /
+      router.openshift.io/cookie_name: defectdojo-session
+  spec:
+    host: defectdojo.apps.${CLUSTER_DOMAIN}
+    path: /
+    to:
+      kind: Service
+      name: defectdojo-django
+      weight: 100
+    port:
+      targetPort: 8080
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+      certificate: |
+        -----BEGIN CERTIFICATE-----
+        # Your certificate here
+        -----END CERTIFICATE-----
+      key: |
+        -----BEGIN PRIVATE KEY-----
+        # Your private key here
+        -----END PRIVATE KEY-----
+      caCertificate: |
+        -----BEGIN CERTIFICATE-----
+        # Your CA certificate here
+        -----END CERTIFICATE-----
+    wildcardPolicy: None
+
+# Route for Grafana
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: grafana
+    namespace: vuln-monitoring
+    labels:
+      app: grafana
+    annotations:
+      haproxy.router.openshift.io/timeout: 300s
+  spec:
+    host: grafana-scanner.apps.${CLUSTER_DOMAIN}
+    path: /
+    to:
+      kind: Service
+      name: grafana
+      weight: 100
+    port:
+      targetPort: 3000
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+    wildcardPolicy: None
+
+# Route for Prometheus
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: prometheus
+    namespace: vuln-monitoring
+    labels:
+      app: prometheus
+    annotations:
+      haproxy.router.openshift.io/timeout: 300s
+      openshift.io/host.generated: "false"
+  spec:
+    host: prometheus-scanner.apps.${CLUSTER_DOMAIN}
+    path: /
+    to:
+      kind: Service
+      name: prometheus-operated
+      weight: 100
+    port:
+      targetPort: 9090
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+    wildcardPolicy: None
+
+# Route for AlertManager
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: alertmanager
+    namespace: vuln-monitoring
+    labels:
+      app: alertmanager
+  spec:
+    host: alertmanager-scanner.apps.${CLUSTER_DOMAIN}
+    path: /
+    to:
+      kind: Service
+      name: alertmanager-operated
+      weight: 100
+    port:
+      targetPort: 9093
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+    wildcardPolicy: None
+
+# Internal Service Route for Snyk Broker (no external access)
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: snyk-broker-internal
+    namespace: vuln-scanning
+    labels:
+      app: snyk-broker
+    annotations:
+      router.openshift.io/host.generated: "true"
+      # Restrict to internal cluster access only
+      haproxy.router.openshift.io/ip_whitelist: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+  spec:
+    to:
+      kind: Service
+      name: snyk-broker
+      weight: 100
+    port:
+      targetPort: 8000
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+    wildcardPolicy: None
+
+# Route for Container Registry UI (if using internal registry with UI)
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: registry-ui
+    namespace: openshift-image-registry
+    labels:
+      app: registry-ui
+  spec:
+    host: registry-ui.apps.${CLUSTER_DOMAIN}
+    path: /
+    to:
+      kind: Service
+      name: image-registry
+      weight: 100
+    port:
+      targetPort: 5000
+    tls:
+      termination: reencrypt
+    wildcardPolicy: None

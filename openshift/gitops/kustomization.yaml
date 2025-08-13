@@ -1,0 +1,194 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: vuln-scanning
+
+namePrefix: vuln-
+nameSuffix: -prod
+
+metadata:
+  labels:
+    app: vulnerability-scanner
+    managed-by: argocd
+  annotations:
+    app.kubernetes.io/managed-by: argocd
+
+resources:
+# Core components
+- ../projects.yaml
+- ../scc-scanner.yaml
+- ../imagestreams.yaml
+- ../buildconfigs.yaml
+- ../deploymentconfigs.yaml
+- ../routes.yaml
+- ../openshift-template.yaml
+
+# Pipelines
+- ../pipelines/scanner-pipeline.yaml
+- ../pipelines/tasks/trivy-scan-task.yaml
+- ../pipelines/tasks/grype-scan-task.yaml
+- ../pipelines/tasks/snyk-scan-task.yaml
+- ../pipelines/tasks/clair-scan-task.yaml
+- ../pipelines/tasks/nuclei-scan-task.yaml
+- ../pipelines/tasks/aggregate-task.yaml
+- ../pipelines/tasks/defectdojo-task.yaml
+- ../pipelines/triggers.yaml
+
+# ConfigMaps
+- configmaps/orchestrator-config.yaml
+- configmaps/scanner-config.yaml
+
+# Secrets (managed by SealedSecrets or External Secrets Operator)
+- secrets/sealed-secrets.yaml
+
+# Services
+- services/
+
+# PVCs
+- storage/
+
+patches:
+# Patch for environment-specific configurations
+- target:
+    group: apps.openshift.io
+    version: v1
+    kind: DeploymentConfig
+    name: scan-orchestrator
+  patch: |-
+    - op: replace
+      path: /spec/replicas
+      value: 3
+    - op: replace
+      path: /spec/template/spec/containers/0/resources/limits/memory
+      value: 4Gi
+
+- target:
+    group: route.openshift.io
+    version: v1
+    kind: Route
+  patch: |-
+    - op: replace
+      path: /spec/host
+      value: scanner-api.apps.prod.example.com
+
+# Strategic merge patches for complex updates
+patchesStrategicMerge:
+- patches/deployment-resources.yaml
+- patches/route-tls.yaml
+- patches/monitoring.yaml
+
+# JSON patches for specific field updates
+patchesJson6902:
+- target:
+    group: apps.openshift.io
+    version: v1
+    kind: DeploymentConfig
+    name: redis
+  path: patches/redis-memory.yaml
+
+- target:
+    group: v1
+    version: v1
+    kind: PersistentVolumeClaim
+    name: postgresql-pvc
+  path: patches/pvc-size.yaml
+
+# Image transformations
+images:
+- name: scan-orchestrator
+  newName: image-registry.openshift-image-registry.svc:5000/vuln-scanning/scan-orchestrator
+  newTag: v1.2.3
+
+- name: trivy-scanner
+  newName: image-registry.openshift-image-registry.svc:5000/vuln-scanning/trivy-scanner
+  newTag: custom-v1.0.0
+
+- name: grype-scanner
+  newName: image-registry.openshift-image-registry.svc:5000/vuln-scanning/grype-scanner
+  newTag: custom-v1.0.0
+
+- name: redis
+  newName: redis
+  newTag: 7.0.11-alpine
+
+- name: postgresql
+  newName: image-registry.openshift-image-registry.svc:5000/openshift/postgresql
+  newTag: 14-el8
+
+# Replace specific values
+replacements:
+- source:
+    kind: ConfigMap
+    name: cluster-config
+    fieldPath: data.domain
+  targets:
+  - select:
+      kind: Route
+    fieldPaths:
+    - spec.host
+
+- source:
+    kind: ConfigMap
+    name: scanner-config
+    fieldPath: data.defectdojo_url
+  targets:
+  - select:
+      kind: DeploymentConfig
+      name: scan-orchestrator
+    fieldPaths:
+    - spec.template.spec.containers.[name=orchestrator].env.[name=DEFECTDOJO_URL].value
+
+# ConfigMap generator for dynamic configs
+configMapGenerator:
+- name: cluster-config
+  literals:
+  - domain=apps.prod.example.com
+  - environment=production
+  - region=us-east-1
+
+- name: scanner-thresholds
+  literals:
+  - critical_threshold=0
+  - high_threshold=5
+  - medium_threshold=20
+  - low_threshold=100
+
+# Secret generator (for development only)
+secretGenerator:
+- name: dev-credentials
+  literals:
+  - username=admin
+  - password=changeme
+  options:
+    disableNameSuffixHash: true
+
+# Variable substitutions
+vars:
+- name: CLUSTER_DOMAIN
+  objref:
+    kind: ConfigMap
+    name: cluster-config
+    apiVersion: v1
+  fieldref:
+    fieldpath: data.domain
+
+- name: REDIS_SERVICE
+  objref:
+    kind: Service
+    name: redis-service
+    apiVersion: v1
+  fieldref:
+    fieldpath: metadata.name
+
+# Common labels for all resources
+commonLabels:
+  app.kubernetes.io/name: vulnerability-scanner
+  app.kubernetes.io/instance: production
+  app.kubernetes.io/component: security
+  app.kubernetes.io/part-of: scanner-platform
+  app.kubernetes.io/managed-by: argocd
+
+# Common annotations
+commonAnnotations:
+  argocd.argoproj.io/sync-wave: "0"
+  app.openshift.io/connects-to: '[{"apiVersion":"apps.openshift.io/v1","kind":"DeploymentConfig","name":"defectdojo"}]'
