@@ -1,0 +1,383 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-cases
+  namespace: vuln-test
+data:
+  test-1-connectivity.sh: |
+    #!/bin/bash
+    # Test Case 1: Basic Connectivity and Health Check
+    
+    echo "TEST 1: Basic Connectivity"
+    echo "=========================="
+    
+    # Check if orchestrator pod is running
+    echo -n "1.1 Checking orchestrator pod status... "
+    POD_STATUS=$(oc get pods -n vuln-test -l app=scan-orchestrator -o jsonpath='{.items[0].status.phase}' 2>/dev/null)
+    if [ "$POD_STATUS" == "Running" ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL (Status: $POD_STATUS)"
+        exit 1
+    fi
+    
+    # Check service endpoint
+    echo -n "1.2 Checking service endpoint... "
+    SVC_IP=$(oc get svc scan-orchestrator -n vuln-test -o jsonpath='{.spec.clusterIP}' 2>/dev/null)
+    if [ ! -z "$SVC_IP" ]; then
+        echo "✓ PASS (IP: $SVC_IP)"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Check route
+    echo -n "1.3 Checking route configuration... "
+    ROUTE_HOST=$(oc get route scan-orchestrator -n vuln-test -o jsonpath='{.spec.host}' 2>/dev/null)
+    if [ ! -z "$ROUTE_HOST" ]; then
+        echo "✓ PASS (Host: $ROUTE_HOST)"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Test health endpoint
+    echo -n "1.4 Testing health endpoint... "
+    POD_NAME=$(oc get pods -n vuln-test -l app=scan-orchestrator -o jsonpath='{.items[0].metadata.name}')
+    HEALTH_CHECK=$(oc exec $POD_NAME -n vuln-test -- curl -s http://localhost:8080/health 2>/dev/null)
+    if echo "$HEALTH_CHECK" | grep -q "healthy"; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    echo "TEST 1: ✓ ALL CHECKS PASSED"
+
+  test-2-scanner.sh: |
+    #!/bin/bash
+    # Test Case 2: Scanner Functionality
+    
+    echo "TEST 2: Scanner Functionality"
+    echo "============================="
+    
+    # Create a test scan job
+    echo -n "2.1 Creating test scan job... "
+    cat <<EOF | oc apply -f - > /dev/null 2>&1
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: scanner-test-$(date +%s)
+      namespace: vuln-test
+    spec:
+      template:
+        spec:
+          containers:
+          - name: trivy
+            image: aquasec/trivy:latest
+            command: ["trivy", "image", "--exit-code", "0", "alpine:3.14"]
+          restartPolicy: Never
+      backoffLimit: 1
+    EOF
+    
+    if [ $? -eq 0 ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Wait for job completion
+    echo -n "2.2 Waiting for scan completion... "
+    for i in {1..60}; do
+        JOB_STATUS=$(oc get jobs -n vuln-test --no-headers | grep scanner-test | awk '{print $2}')
+        if [[ "$JOB_STATUS" == "1/1" ]]; then
+            echo "✓ PASS"
+            break
+        elif [[ $i -eq 60 ]]; then
+            echo "✗ FAIL (Timeout)"
+            exit 1
+        fi
+        sleep 2
+    done
+    
+    # Check job logs
+    echo -n "2.3 Verifying scan results... "
+    JOB_NAME=$(oc get jobs -n vuln-test --no-headers | grep scanner-test | awk '{print $1}' | head -1)
+    JOB_LOGS=$(oc logs job/$JOB_NAME -n vuln-test 2>/dev/null)
+    if echo "$JOB_LOGS" | grep -q "Total:"; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    echo "TEST 2: ✓ ALL CHECKS PASSED"
+
+  test-3-resources.sh: |
+    #!/bin/bash
+    # Test Case 3: Resource Management
+    
+    echo "TEST 3: Resource Management"
+    echo "==========================="
+    
+    # Check resource limits
+    echo -n "3.1 Checking resource limits... "
+    POD_NAME=$(oc get pods -n vuln-test -l app=scan-orchestrator -o jsonpath='{.items[0].metadata.name}')
+    MEMORY_LIMIT=$(oc get pod $POD_NAME -n vuln-test -o jsonpath='{.spec.containers[0].resources.limits.memory}')
+    if [ "$MEMORY_LIMIT" == "256Mi" ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL (Expected: 256Mi, Got: $MEMORY_LIMIT)"
+        exit 1
+    fi
+    
+    # Check resource requests
+    echo -n "3.2 Checking resource requests... "
+    CPU_REQUEST=$(oc get pod $POD_NAME -n vuln-test -o jsonpath='{.spec.containers[0].resources.requests.cpu}')
+    if [ "$CPU_REQUEST" == "100m" ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL (Expected: 100m, Got: $CPU_REQUEST)"
+        exit 1
+    fi
+    
+    # Check actual resource usage
+    echo -n "3.3 Checking actual resource usage... "
+    METRICS=$(oc adm top pod $POD_NAME -n vuln-test --no-headers 2>/dev/null || echo "Metrics not available")
+    if [ "$METRICS" != "Metrics not available" ]; then
+        echo "✓ PASS"
+        echo "    Current usage: $METRICS"
+    else
+        echo "⚠ SKIP (Metrics not available on this cluster)"
+    fi
+    
+    echo "TEST 3: ✓ ALL CHECKS PASSED"
+
+  test-4-persistence.sh: |
+    #!/bin/bash
+    # Test Case 4: Data Persistence
+    
+    echo "TEST 4: Data Persistence"
+    echo "========================"
+    
+    # Test ConfigMap mounting
+    echo -n "4.1 Checking ConfigMap mount... "
+    POD_NAME=$(oc get pods -n vuln-test -l app=scan-orchestrator -o jsonpath='{.items[0].metadata.name}')
+    CONFIG_EXISTS=$(oc exec $POD_NAME -n vuln-test -- ls /etc/orchestrator/ 2>/dev/null | grep -c config.yaml)
+    if [ "$CONFIG_EXISTS" -eq 1 ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Test temp directory
+    echo -n "4.2 Checking temp directory... "
+    TEMP_WRITABLE=$(oc exec $POD_NAME -n vuln-test -- sh -c "echo test > /tmp/test.txt && cat /tmp/test.txt" 2>/dev/null)
+    if [ "$TEMP_WRITABLE" == "test" ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Test scan results storage
+    echo -n "4.3 Testing scan results storage... "
+    oc exec $POD_NAME -n vuln-test -- sh -c "mkdir -p /tmp/scan-results && echo '{\"test\":\"data\"}' > /tmp/scan-results/test.json" 2>/dev/null
+    RESULT_EXISTS=$(oc exec $POD_NAME -n vuln-test -- cat /tmp/scan-results/test.json 2>/dev/null)
+    if echo "$RESULT_EXISTS" | grep -q "test"; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    echo "TEST 4: ✓ ALL CHECKS PASSED"
+
+  test-5-security.sh: |
+    #!/bin/bash
+    # Test Case 5: Security Configuration
+    
+    echo "TEST 5: Security Configuration"
+    echo "=============================="
+    
+    # Check ServiceAccount
+    echo -n "5.1 Checking ServiceAccount... "
+    SA_NAME=$(oc get pods -n vuln-test -l app=scan-orchestrator -o jsonpath='{.items[0].spec.serviceAccountName}')
+    if [ "$SA_NAME" == "scan-orchestrator" ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL (Expected: scan-orchestrator, Got: $SA_NAME)"
+        exit 1
+    fi
+    
+    # Check RBAC
+    echo -n "5.2 Checking RBAC permissions... "
+    ROLE_EXISTS=$(oc get role scanner-role -n vuln-test 2>/dev/null | grep -c scanner-role)
+    if [ "$ROLE_EXISTS" -eq 1 ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Check NetworkPolicy (if exists)
+    echo -n "5.3 Checking NetworkPolicy... "
+    NP_EXISTS=$(oc get networkpolicy -n vuln-test 2>/dev/null | grep -c scanner-network-policy)
+    if [ "$NP_EXISTS" -eq 1 ]; then
+        echo "✓ PASS"
+    else
+        echo "⚠ SKIP (NetworkPolicy not configured)"
+    fi
+    
+    # Check non-root user
+    echo -n "5.4 Checking container user... "
+    POD_NAME=$(oc get pods -n vuln-test -l app=scan-orchestrator -o jsonpath='{.items[0].metadata.name}')
+    USER_ID=$(oc exec $POD_NAME -n vuln-test -- id -u 2>/dev/null)
+    if [ "$USER_ID" != "0" ]; then
+        echo "✓ PASS (UID: $USER_ID)"
+    else
+        echo "⚠ WARNING (Running as root)"
+    fi
+    
+    echo "TEST 5: ✓ ALL CHECKS PASSED"
+
+  test-6-integration.sh: |
+    #!/bin/bash
+    # Test Case 6: Integration Test
+    
+    echo "TEST 6: Integration Test"
+    echo "========================"
+    
+    # Test end-to-end scanning workflow
+    echo "6.1 Starting end-to-end scan test..."
+    
+    # Create scan request
+    echo -n "  Creating scan request... "
+    cat <<EOF | oc apply -f - > /dev/null 2>&1
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: integration-test-$(date +%s)
+      namespace: vuln-test
+    spec:
+      template:
+        spec:
+          containers:
+          - name: integration
+            image: curlimages/curl:latest
+            command:
+            - sh
+            - -c
+            - |
+              # Get orchestrator service
+              ORCHESTRATOR_SVC="scan-orchestrator.vuln-test.svc.cluster.local:8080"
+              
+              # Test health endpoint
+              curl -f http://\$ORCHESTRATOR_SVC/health || exit 1
+              
+              # Simulate scan request
+              curl -f http://\$ORCHESTRATOR_SVC/scan || exit 1
+              
+              echo "Integration test completed"
+          restartPolicy: Never
+      backoffLimit: 3
+    EOF
+    
+    if [ $? -eq 0 ]; then
+        echo "✓ PASS"
+    else
+        echo "✗ FAIL"
+        exit 1
+    fi
+    
+    # Wait for integration test
+    echo -n "  Waiting for integration test... "
+    for i in {1..30}; do
+        JOB_STATUS=$(oc get jobs -n vuln-test --no-headers | grep integration-test | awk '{print $2}')
+        if [[ "$JOB_STATUS" == "1/1" ]]; then
+            echo "✓ PASS"
+            break
+        elif [[ $i -eq 30 ]]; then
+            echo "✗ FAIL (Timeout)"
+            exit 1
+        fi
+        sleep 2
+    done
+    
+    # Check CronJob (if exists)
+    echo -n "6.2 Checking scheduled scanning... "
+    CRON_EXISTS=$(oc get cronjob -n vuln-test 2>/dev/null | grep -c scheduled-scan)
+    if [ "$CRON_EXISTS" -eq 1 ]; then
+        echo "✓ PASS"
+    else
+        echo "⚠ SKIP (CronJob not configured)"
+    fi
+    
+    echo "TEST 6: ✓ ALL CHECKS PASSED"
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: run-all-tests
+  namespace: vuln-test
+spec:
+  template:
+    spec:
+      serviceAccountName: scan-orchestrator
+      containers:
+      - name: test-runner
+        image: registry.access.redhat.com/ubi8/ubi:latest
+        command:
+        - bash
+        - -c
+        - |
+          # Install oc CLI
+          curl -L https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable/openshift-client-linux.tar.gz | tar xz
+          mv oc /usr/local/bin/
+          
+          # Run all tests
+          echo "================================"
+          echo "VULNERABILITY SCANNER TEST SUITE"
+          echo "================================"
+          echo ""
+          
+          TOTAL_TESTS=0
+          PASSED_TESTS=0
+          FAILED_TESTS=0
+          
+          # Run each test
+          for i in {1..6}; do
+              echo ""
+              TEST_SCRIPT=$(oc get configmap test-cases -n vuln-test -o jsonpath="{.data.test-$i-*.sh}")
+              
+              if bash -c "$TEST_SCRIPT"; then
+                  ((PASSED_TESTS++))
+              else
+                  ((FAILED_TESTS++))
+              fi
+              ((TOTAL_TESTS++))
+              echo ""
+          done
+          
+          # Summary
+          echo "================================"
+          echo "TEST SUMMARY"
+          echo "================================"
+          echo "Total Tests: $TOTAL_TESTS"
+          echo "Passed: $PASSED_TESTS"
+          echo "Failed: $FAILED_TESTS"
+          
+          if [ $FAILED_TESTS -eq 0 ]; then
+              echo ""
+              echo "✓ ALL TESTS PASSED!"
+              exit 0
+          else
+              echo ""
+              echo "✗ SOME TESTS FAILED"
+              exit 1
+          fi
+      restartPolicy: Never
+  backoffLimit: 1

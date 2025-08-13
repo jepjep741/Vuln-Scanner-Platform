@@ -1,0 +1,372 @@
+apiVersion: v1
+kind: List
+metadata:
+  name: minimal-vuln-scanner
+items:
+# Namespace
+- apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: vuln-test
+    labels:
+      name: vuln-test
+      environment: test
+    annotations:
+      openshift.io/display-name: "Vulnerability Scanner Test"
+      openshift.io/description: "Minimal test deployment for single-node OpenShift"
+
+# ConfigMap for orchestrator
+- apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: orchestrator-config
+    namespace: vuln-test
+  data:
+    config.yaml: |
+      server:
+        port: 8080
+        metrics_port: 9090
+        log_level: debug
+      
+      # Minimal scanner configuration - only Trivy enabled
+      scanners:
+        trivy:
+          enabled: true
+          timeout: 300
+          cache_dir: /tmp/trivy-cache
+        grype:
+          enabled: false
+        snyk:
+          enabled: false
+        clair:
+          enabled: false
+        nuclei:
+          enabled: false
+      
+      # Use in-memory storage for testing
+      storage:
+        type: memory
+        results_retention: 1h
+      
+      # Simplified queue for single-node
+      queue:
+        type: memory
+        max_workers: 2
+
+# ServiceAccount
+- apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-test
+
+# Role for basic permissions
+- apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: scanner-role
+    namespace: vuln-test
+  rules:
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+
+# RoleBinding
+- apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: scanner-binding
+    namespace: vuln-test
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: scanner-role
+  subjects:
+  - kind: ServiceAccount
+    name: scan-orchestrator
+    namespace: vuln-test
+
+# Lightweight Deployment (using regular Deployment for testing)
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-test
+    labels:
+      app: scan-orchestrator
+      component: orchestrator
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: scan-orchestrator
+    template:
+      metadata:
+        labels:
+          app: scan-orchestrator
+          component: orchestrator
+      spec:
+        serviceAccountName: scan-orchestrator
+        containers:
+        - name: orchestrator
+          # Use a simple Python web server for testing
+          image: python:3.9-slim
+          command:
+          - python
+          - -c
+          - |
+            from http.server import HTTPServer, BaseHTTPRequestHandler
+            import json
+            import os
+            
+            class HealthHandler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.path == '/health':
+                        self.send_response(200)
+                        self.send_header('Content-type', 'application/json')
+                        self.end_headers()
+                        response = {'status': 'healthy', 'scanner': 'test-mode'}
+                        self.wfile.write(json.dumps(response).encode())
+                    elif self.path == '/scan':
+                        self.send_response(200)
+                        self.send_header('Content-type', 'application/json')
+                        self.end_headers()
+                        response = {'status': 'scanning', 'image': 'test'}
+                        self.wfile.write(json.dumps(response).encode())
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                
+                def log_message(self, format, *args):
+                    return  # Suppress logs for cleaner output
+            
+            print("Starting test orchestrator on port 8080...")
+            server = HTTPServer(('0.0.0.0', 8080), HealthHandler)
+            server.serve_forever()
+          ports:
+          - name: http
+            containerPort: 8080
+            protocol: TCP
+          - name: metrics
+            containerPort: 9090
+            protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          volumeMounts:
+          - name: config
+            mountPath: /etc/orchestrator
+          - name: temp
+            mountPath: /tmp
+        volumes:
+        - name: config
+          configMap:
+            name: orchestrator-config
+        - name: temp
+          emptyDir: {}
+
+# Service
+- apiVersion: v1
+  kind: Service
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-test
+    labels:
+      app: scan-orchestrator
+  spec:
+    type: ClusterIP
+    selector:
+      app: scan-orchestrator
+    ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP
+
+# Route for external access
+- apiVersion: route.openshift.io/v1
+  kind: Route
+  metadata:
+    name: scan-orchestrator
+    namespace: vuln-test
+    labels:
+      app: scan-orchestrator
+  spec:
+    to:
+      kind: Service
+      name: scan-orchestrator
+    port:
+      targetPort: http
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+
+# Test Scanner Job (Trivy)
+- apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: trivy-test-scan
+    namespace: vuln-test
+    labels:
+      app: trivy-scanner
+      test: initial
+  spec:
+    parallelism: 1
+    completions: 1
+    backoffLimit: 3
+    template:
+      metadata:
+        labels:
+          app: trivy-scanner
+          job: test-scan
+      spec:
+        restartPolicy: Never
+        containers:
+        - name: trivy
+          image: aquasec/trivy:latest
+          command:
+          - sh
+          - -c
+          - |
+            echo "=== Starting Trivy Test Scan ==="
+            echo "Updating Trivy database..."
+            trivy image --download-db-only
+            
+            echo "Scanning nginx:latest..."
+            trivy image --format table --severity HIGH,CRITICAL nginx:latest
+            
+            echo "Generating JSON report..."
+            trivy image --format json --output /tmp/scan-results.json nginx:latest
+            
+            if [ -f /tmp/scan-results.json ]; then
+              echo "✓ Scan completed successfully"
+              echo "Results preview:"
+              head -n 50 /tmp/scan-results.json
+            else
+              echo "✗ Scan failed"
+              exit 1
+            fi
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "200m"
+            limits:
+              memory: "1Gi"
+              cpu: "1000m"
+          volumeMounts:
+          - name: cache
+            mountPath: /tmp
+        volumes:
+        - name: cache
+          emptyDir: {}
+
+# CronJob for scheduled scanning (optional)
+- apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: scheduled-scan
+    namespace: vuln-test
+  spec:
+    schedule: "*/30 * * * *"  # Every 30 minutes for testing
+    concurrencyPolicy: Forbid
+    successfulJobsHistoryLimit: 3
+    failedJobsHistoryLimit: 1
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: Never
+            containers:
+            - name: scanner
+              image: aquasec/trivy:latest
+              command:
+              - trivy
+              - image
+              - --format
+              - json
+              - --quiet
+              - nginx:alpine
+              resources:
+                requests:
+                  memory: "256Mi"
+                  cpu: "100m"
+                limits:
+                  memory: "512Mi"
+                  cpu: "500m"
+
+# ConfigMap for test images to scan
+- apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: test-images
+    namespace: vuln-test
+  data:
+    images.txt: |
+      nginx:latest
+      nginx:alpine
+      redis:7-alpine
+      python:3.9-slim
+      node:16-alpine
+      ubuntu:22.04
+
+# NetworkPolicy (optional, for testing network isolation)
+- apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: scanner-network-policy
+    namespace: vuln-test
+  spec:
+    podSelector:
+      matchLabels:
+        app: scan-orchestrator
+    policyTypes:
+    - Ingress
+    - Egress
+    ingress:
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: vuln-test
+      ports:
+      - protocol: TCP
+        port: 8080
+    egress:
+    - to:
+      - namespaceSelector: {}
+      ports:
+      - protocol: TCP
+        port: 443
+      - protocol: TCP
+        port: 80
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: kube-system
+      ports:
+      - protocol: TCP
+        port: 53
+      - protocol: UDP
+        port: 53
